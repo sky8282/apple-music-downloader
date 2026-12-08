@@ -747,18 +747,40 @@ func (c *Client) FetchLicense(ctx context.Context, addrs []string, adamID, chall
 	return "", lastErr
 }
 
-func (c *Client) FetchLyrics(ctx context.Context, addrs []string, adamID string) (string, error) {
+type LyricsQuery struct {
+	Language string
+	Syllable string
+	Script   string
+}
+
+func (c *Client) FetchLyrics(ctx context.Context, addrs []string, adamID string, opts ...LyricsQuery) (string, error) {
 	adamStr := strings.TrimSpace(adamID)
 	if adamStr == "" {
 		return "", errors.New("adamId 为空")
 	}
+	var q LyricsQuery
+	if len(opts) > 0 {
+		q = opts[0]
+	}
+	vals := url.Values{}
+	vals.Set("adamId", adamStr)
+	if strings.TrimSpace(q.Language) != "" {
+		vals.Set("language", strings.TrimSpace(q.Language))
+	}
+	if strings.TrimSpace(q.Syllable) != "" {
+		vals.Set("syllable", strings.TrimSpace(q.Syllable))
+	}
+	if strings.TrimSpace(q.Script) != "" {
+		vals.Set("script", strings.TrimSpace(q.Script))
+	}
+
 	var lastErr error = errors.New("无可用 Wrapper 地址")
 	for _, addr := range addrs {
 		base := NormalizeBaseURL(addr)
 		if base == "" {
 			continue
 		}
-		u := fmt.Sprintf("%s%s?adamId=%s", base, wrapperLyricsPath, url.QueryEscape(adamStr))
+		u := fmt.Sprintf("%s%s?%s", base, wrapperLyricsPath, vals.Encode())
 		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		req, err := prepareWrapperRequest(reqCtx, u)
 		if err != nil {
