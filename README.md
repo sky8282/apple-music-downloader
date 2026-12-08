@@ -41,6 +41,10 @@ Original script by Sorrow. Modified by me to include some fixes and improvements
 ```text
 go mod tidy
 ```
+### 解密端使用
+```text
+https://github.com/AMDL-Web/native-lite
+```
 ### UI相关：
 * 自行安装 node， 安装成功后，检查 node -v 和 npm -v
 * 安装 ui 程序需要的依赖
