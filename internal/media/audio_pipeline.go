@@ -1,0 +1,739 @@
+package media
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const audioFixedKeyURI = "skd://itunes.apple.com/P000000000/s1/e1"
+
+var (
+	audioMethodRe    = regexp.MustCompile(`METHOD=([^,]+)`)
+	audioURIRe       = regexp.MustCompile(`URI="([^"]+)"`)
+	audioByteRangeRe = regexp.MustCompile(`BYTERANGE="([^"]+)"`)
+	audioFileAdamRe  = regexp.MustCompile(`_A(\d+)_`)
+	audioPathAdamRe  = regexp.MustCompile(`/(?:aod|vod)/\d+/\d+/(\d+)/`)
+)
+
+type ProgressUpdate struct {
+	Percentage int
+	SpeedBPS   float64
+	Stage      string
+}
+
+type KeyResolver interface {
+	ResolveAudioKey(ctx context.Context, adamID, skdURI string) (key []byte, iv []byte, err error)
+}
+
+type AudioPiece struct {
+	URL         string
+	Start       int64
+	End         int64
+	HasRange    bool
+	IsInit      bool
+	KeyKind     string
+	Duration    float64
+	StartOffset float64
+}
+
+type AudioPlaylist struct {
+	Init          AudioPiece
+	Segments      []AudioPiece
+	AdamID        string
+	KeyURI        string
+	Duration      float64
+	TotalSize     int64
+	HasByteRanges bool
+}
+
+func resolveRelativeURL(raw, baseStr string) (string, error) {
+	base, err := url.Parse(baseStr)
+	if err != nil {
+		return "", err
+	}
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	return base.ResolveReference(ref).String(), nil
+}
+
+func parseHLSByteRange(val string, fallbackOffset int64) (int64, int64, error) {
+	clean := strings.TrimSpace(strings.ReplaceAll(val, `"`, ""))
+	parts := strings.Split(clean, "@")
+	length, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || length <= 0 {
+		return 0, 0, fmt.Errorf("invalid byterange length: %q", val)
+	}
+	start := fallbackOffset
+	if len(parts) >= 2 && parts[1] != "" {
+		start, err = strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || start < 0 {
+			return 0, 0, fmt.Errorf("invalid byterange offset: %q", val)
+		}
+	}
+	return start, start + length - 1, nil
+}
+
+func ParseAudioPlaylist(text, playlistURL, fallbackAdamID string) (*AudioPlaylist, error) {
+	uObj, err := url.Parse(playlistURL)
+	if err != nil {
+		return nil, err
+	}
+	adamID := uObj.Query().Get("adamId")
+	if adamID == "" {
+		fileName := path.Base(uObj.Path)
+		if m := audioFileAdamRe.FindStringSubmatch(fileName); len(m) >= 2 {
+			adamID = m[1]
+		}
+	}
+	if adamID == "" {
+		adamID = fallbackAdamID
+	}
+
+	var (
+		hasInit       bool
+		initPiece     AudioPiece
+		keyURI        string
+		currentKey    string
+		totalDuration float64
+		pendingDur    float64
+		nextByte      int64
+		hasRange      bool
+		pendingStart  int64
+		pendingEnd    int64
+		segments      []AudioPiece
+	)
+
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-KEY:"):
+			method := ""
+			if m := audioMethodRe.FindStringSubmatch(line); len(m) >= 2 {
+				method = strings.TrimSpace(m[1])
+			}
+			uri := ""
+			if m := audioURIRe.FindStringSubmatch(line); len(m) >= 2 {
+				uri = strings.TrimSpace(m[1])
+			}
+			if method == "NONE" || uri == "" {
+				currentKey = ""
+			} else {
+				currentKey = uri
+				if currentKey != audioFixedKeyURI && keyURI == "" {
+					keyURI = currentKey
+				}
+			}
+		case strings.HasPrefix(line, "#EXT-X-MAP:"):
+			mURI := audioURIRe.FindStringSubmatch(line)
+			if len(mURI) < 2 {
+				return nil, errors.New("M3U8 缺少 #EXT-X-MAP URI")
+			}
+			absURL, err := resolveRelativeURL(mURI[1], playlistURL)
+			if err != nil {
+				return nil, err
+			}
+			initPiece = AudioPiece{URL: absURL, IsInit: true}
+			if mRange := audioByteRangeRe.FindStringSubmatch(line); len(mRange) >= 2 {
+				st, ed, err := parseHLSByteRange(mRange[1], 0)
+				if err != nil {
+					return nil, err
+				}
+				initPiece.Start = st
+				initPiece.End = ed
+				initPiece.HasRange = true
+				nextByte = ed + 1
+			}
+			hasInit = true
+		case strings.HasPrefix(line, "#EXTINF:"):
+			val := strings.Split(line[8:], ",")[0]
+			if d, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil {
+				pendingDur = d
+			}
+		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
+			st, ed, err := parseHLSByteRange(line[17:], nextByte)
+			if err != nil {
+				return nil, err
+			}
+			pendingStart = st
+			pendingEnd = ed
+			hasRange = true
+			nextByte = ed + 1
+		case !strings.HasPrefix(line, "#"):
+			absURL, err := resolveRelativeURL(line, playlistURL)
+			if err != nil {
+				return nil, err
+			}
+			keyKind := ""
+			if currentKey == audioFixedKeyURI {
+				keyKind = "fixed"
+			} else if currentKey != "" {
+				keyKind = "track"
+			}
+			seg := AudioPiece{
+				URL:         absURL,
+				StartOffset: totalDuration,
+				Duration:    pendingDur,
+				KeyKind:     keyKind,
+			}
+			if hasRange {
+				seg.Start = pendingStart
+				seg.End = pendingEnd
+				seg.HasRange = true
+			}
+			segments = append(segments, seg)
+			totalDuration += pendingDur
+			pendingDur = 0
+			hasRange = false
+		}
+	}
+
+	if !hasInit || len(segments) == 0 {
+		return nil, errors.New("M3U8 不包含有效的 init 或媒体分片")
+	}
+
+	isLinear := strings.Contains(playlistURL, "linear") || strings.Contains(keyURI, "linear")
+	if isLinear {
+		adamID = "0"
+	} else if m := audioPathAdamRe.FindStringSubmatch(initPiece.URL); len(m) >= 2 {
+		adamID = m[1]
+	}
+
+	needTrackKey := false
+	for _, s := range segments {
+		if s.KeyKind == "track" {
+			needTrackKey = true
+			break
+		}
+	}
+	if needTrackKey && (keyURI == "" || adamID == "") {
+		return nil, errors.New("M3U8 缺少有效的密钥 URI 或 adamId")
+	}
+
+	hasByteRanges := segments[0].HasRange
+	var totalSize int64
+	if hasByteRanges {
+		totalSize = segments[len(segments)-1].End + 1
+	}
+
+	return &AudioPlaylist{
+		Init:          initPiece,
+		Segments:      segments,
+		AdamID:        adamID,
+		KeyURI:        keyURI,
+		Duration:      totalDuration,
+		TotalSize:     totalSize,
+		HasByteRanges: hasByteRanges,
+	}, nil
+}
+
+func CoalesceAudioPieces(pl *AudioPlaylist) []AudioPiece {
+	if !pl.HasByteRanges || len(pl.Segments) <= 1 {
+		out := make([]AudioPiece, 0, 1+len(pl.Segments))
+		out = append(out, pl.Init)
+		out = append(out, pl.Segments...)
+		return out
+	}
+	var mergeMax int64 = 1536 * 1024
+	if pl.TotalSize >= 30*1024*1024 {
+		mergeMax = 3840 * 1024
+	} else if pl.TotalSize >= 12*1024*1024 {
+		mergeMax = 2560 * 1024
+	}
+
+	merged := make([]AudioPiece, 0, len(pl.Segments)/2+2)
+	merged = append(merged, pl.Init)
+
+	var cur *AudioPiece
+	for _, seg := range pl.Segments {
+		if cur != nil &&
+			cur.URL == seg.URL &&
+			cur.KeyKind == seg.KeyKind &&
+			cur.End+1 == seg.Start &&
+			(seg.End-cur.Start+1) <= mergeMax {
+			cur.End = seg.End
+			cur.Duration += seg.Duration
+		} else {
+			cp := seg
+			merged = append(merged, cp)
+			cur = &merged[len(merged)-1]
+		}
+	}
+	return merged
+}
+
+type AudioDownloadOptions struct {
+	AdamID      string
+	M3U8URL     string
+	OutputPath  string
+	AlacToFlac  bool
+	Metadata    MP4Metadata
+	CoverBytes  []byte
+	Concurrency int
+	BufferKB    int
+	HTTPClient  *http.Client
+	KeyResolver KeyResolver
+	Progress    chan<- ProgressUpdate
+}
+
+type AudioDownloadResult struct {
+	OutputPath   string
+	IsFlac       bool
+	BytesWritten int64
+	AlacRepaired int
+}
+
+func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece AudioPiece, netBytes *atomic.Int64) ([]byte, error) {
+	var wantLen int64 = -1
+	if piece.HasRange {
+		wantLen = piece.End - piece.Start + 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, piece.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		if piece.HasRange {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", piece.Start, piece.End))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+		} else {
+			var data []byte
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if wantLen > 0 && resp.StatusCode == http.StatusPartialContent {
+					data = make([]byte, wantLen)
+					n, rErr := io.ReadFull(resp.Body, data)
+					if rErr == nil {
+						netBytes.Add(int64(n))
+						resp.Body.Close()
+						return data, nil
+					}
+					lastErr = fmt.Errorf("分片长度不足: got %d want %d (%v)", n, wantLen, rErr)
+				} else {
+					data, err = io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err != nil {
+						lastErr = err
+					} else {
+						netBytes.Add(int64(len(data)))
+						if resp.StatusCode == http.StatusOK && wantLen > 0 && int64(len(data)) > wantLen {
+							if piece.End+1 <= int64(len(data)) {
+								data = data[piece.Start : piece.End+1]
+							}
+						}
+						if wantLen > 0 && int64(len(data)) != wantLen {
+							lastErr = fmt.Errorf("分片长度异常: got %d want %d", len(data), wantLen)
+						} else {
+							return data, nil
+						}
+					}
+				}
+			} else {
+				resp.Body.Close()
+				lastErr = fmt.Errorf("分片 HTTP %d", resp.StatusCode)
+			}
+		}
+		if attempt < 3 {
+			backoff := time.Duration(500*(1<<attempt)) * time.Millisecond
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return nil, lastErr
+}
+
+func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioDownloadResult, error) {
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.M3U8URL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求音频 M3U8 失败: %w", err)
+	}
+	m3u8Bytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("音频 M3U8 HTTP %d", resp.StatusCode)
+	}
+
+	pl, err := ParseAudioPlaylist(string(m3u8Bytes), resp.Request.URL.String(), opts.AdamID)
+	if err != nil {
+		return nil, err
+	}
+	pieces := CoalesceAudioPieces(pl)
+
+	needFixedKey := false
+	needTrackKey := false
+	isLinear := strings.Contains(pl.KeyURI, "linear")
+	for _, p := range pieces[1:] {
+		if p.KeyKind == "fixed" {
+			needFixedKey = true
+		} else if p.KeyKind == "track" && !isLinear {
+			needTrackKey = true
+		}
+	}
+	if (needFixedKey || needTrackKey) && opts.KeyResolver == nil {
+		return nil, errors.New("缺少 KeyResolver，无法解密音频流")
+	}
+
+	var (
+		initRaw    []byte
+		fixedKey   []byte
+		fixedIV    []byte
+		trackKey   []byte
+		trackIV    []byte
+		initErr    error
+		fixedErr   error
+		trackErr   error
+		netBytes   atomic.Int64
+		doneBytes  atomic.Int64
+		repairedN  atomic.Int64
+		startTime  = time.Now()
+		lastReport atomic.Int64
+	)
+
+	sendProgress := func(stage string, force bool) {
+		if opts.Progress == nil {
+			return
+		}
+		nowNs := time.Now().UnixNano()
+		if !force {
+			prev := lastReport.Load()
+			if nowNs-prev < int64(150*time.Millisecond) {
+				return
+			}
+			if !lastReport.CompareAndSwap(prev, nowNs) {
+				return
+			}
+		}
+		elapsed := time.Since(startTime).Seconds()
+		var speed float64
+		if elapsed > 0.05 {
+			speed = float64(netBytes.Load()) / elapsed
+		}
+		pct := 0
+		if pl.TotalSize > 0 {
+			pct = int(doneBytes.Load() * 100 / pl.TotalSize)
+		}
+		if pct > 99 && !force {
+			pct = 99
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		select {
+		case opts.Progress <- ProgressUpdate{Percentage: pct, SpeedBPS: speed, Stage: stage}:
+		default:
+		}
+	}
+
+	var prepWg sync.WaitGroup
+	prepWg.Add(1)
+	go func() {
+		defer prepWg.Done()
+		initRaw, initErr = fetchAudioPieceWithRetry(ctx, client, pieces[0], &netBytes)
+	}()
+	if needFixedKey {
+		prepWg.Add(1)
+		go func() {
+			defer prepWg.Done()
+			fixedKey, fixedIV, fixedErr = opts.KeyResolver.ResolveAudioKey(ctx, pl.AdamID, audioFixedKeyURI)
+		}()
+	}
+	if needTrackKey {
+		prepWg.Add(1)
+		go func() {
+			defer prepWg.Done()
+			trackKey, trackIV, trackErr = opts.KeyResolver.ResolveAudioKey(ctx, pl.AdamID, pl.KeyURI)
+		}()
+	}
+	prepWg.Wait()
+
+	if initErr != nil {
+		return nil, fmt.Errorf("下载音频 init 段失败: %w", initErr)
+	}
+	if fixedErr != nil {
+		return nil, fmt.Errorf("获取预取密钥失败: %w", fixedErr)
+	}
+	if trackErr != nil {
+		return nil, fmt.Errorf("获取曲目密钥失败: %w", trackErr)
+	}
+
+	protInfo, _ := ExtractInitProtectionInfo(initRaw)
+	if len(fixedIV) == 0 && len(protInfo.ConstantIV) == 16 {
+		fixedIV = protInfo.ConstantIV
+	}
+	if len(trackIV) == 0 && len(protInfo.ConstantIV) == 16 {
+		trackIV = protInfo.ConstantIV
+	}
+
+	PatchInitInPlace(initRaw)
+	alacCfg, hasAlac := ExtractAlacConfig(initRaw)
+	isFlacMode := opts.AlacToFlac && hasAlac
+
+	outFile, err := os.Create(opts.OutputPath)
+	if err != nil {
+		return nil, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = outFile.Close()
+			_ = os.Remove(opts.OutputPath)
+		}
+	}()
+
+	bufKB := opts.BufferKB
+	if bufKB <= 0 {
+		bufKB = 4096
+	}
+	if bufKB > 8192 {
+		bufKB = 8192
+	}
+	bw := bufio.NewWriterSize(outFile, bufKB*1024)
+
+	var (
+		flacEnc      *FlacStreamEncoder
+		totalDelta   int64
+		stsdMerged   bool
+		bytesWritten int64
+	)
+
+	if isFlacMode {
+		flacEnc, err = NewFlacStreamEncoder(alacCfg.MagicCookie, opts.Metadata, opts.CoverBytes)
+		if err != nil {
+			return nil, fmt.Errorf("初始化纯 Go FLAC 编码器失败: %w", err)
+		}
+		hdr := flacEnc.HeaderBytes()
+		if _, err := bw.Write(hdr); err != nil {
+			return nil, err
+		}
+		bytesWritten += int64(len(hdr))
+	} else {
+		patchedInit, delta, merged := InjectMP4Tags(initRaw, opts.Metadata, opts.CoverBytes, 0)
+		totalDelta = delta
+		stsdMerged = merged
+		if _, err := bw.Write(patchedInit); err != nil {
+			return nil, err
+		}
+		bytesWritten += int64(len(patchedInit))
+	}
+	doneBytes.Add(int64(len(initRaw)))
+	sendProgress("download", false)
+
+	concurrency := opts.Concurrency
+	if concurrency <= 0 {
+		concurrency = 6
+	}
+	if concurrency > 12 {
+		concurrency = 12
+	}
+	segCount := len(pieces) - 1
+	if segCount < concurrency {
+		concurrency = segCount
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	maxWindow := concurrency * 2
+	if maxWindow < 4 {
+		maxWindow = 4
+	}
+
+	pipeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		winMu       sync.Mutex
+		winCond     = sync.NewCond(&winMu)
+		readyMap    = make(map[int][]byte)
+		nextFetch   = 1
+		nextWrite   = 1
+		firstErr    error
+		firstErrMu  sync.Mutex
+	)
+	setErr := func(e error) {
+		if e == nil {
+			return
+		}
+		firstErrMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		firstErrMu.Unlock()
+		cancel()
+		winCond.Broadcast()
+	}
+
+	var workerWg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		workerWg.Add(1)
+		go func() {
+			defer workerWg.Done()
+			for {
+				winMu.Lock()
+				if pipeCtx.Err() != nil || nextFetch >= len(pieces) {
+					winMu.Unlock()
+					return
+				}
+				idx := nextFetch
+				nextFetch++
+				for idx-nextWrite >= maxWindow && pipeCtx.Err() == nil {
+					winCond.Wait()
+				}
+				if pipeCtx.Err() != nil {
+					winMu.Unlock()
+					return
+				}
+				winMu.Unlock()
+
+				piece := pieces[idx]
+				raw, err := fetchAudioPieceWithRetry(pipeCtx, client, piece, &netBytes)
+				if err != nil {
+					setErr(fmt.Errorf("下载分片 %d 失败: %w", idx, err))
+					return
+				}
+
+				var k, iv []byte
+				if piece.KeyKind == "fixed" {
+					k, iv = fixedKey, fixedIV
+				} else if piece.KeyKind == "track" && !isLinear {
+					k, iv = trackKey, trackIV
+				}
+
+				fragDelta := totalDelta
+				fragForceSDI := stsdMerged
+				if isFlacMode {
+					fragDelta = 0
+					fragForceSDI = false
+				}
+
+				if err := DecryptFragmentInPlace(raw, k, iv, protInfo.CryptBlocks, protInfo.SkipBlocks, fragDelta, fragForceSDI); err != nil {
+					setErr(fmt.Errorf("解密分片 %d 失败: %w", idx, err))
+					return
+				}
+				if !isFlacMode && hasAlac {
+					if n := RepairAlacFragmentInPlace(raw, alacCfg); n > 0 {
+						repairedN.Add(int64(n))
+					}
+				}
+
+				doneBytes.Add(int64(len(raw)))
+				sendProgress("download", false)
+
+				winMu.Lock()
+				readyMap[idx] = raw
+				winCond.Broadcast()
+				winMu.Unlock()
+			}
+		}()
+	}
+
+	for nextWrite < len(pieces) {
+		winMu.Lock()
+		for {
+			if buf, ok := readyMap[nextWrite]; ok {
+				delete(readyMap, nextWrite)
+				curIdx := nextWrite
+				nextWrite++
+				winCond.Broadcast()
+				winMu.Unlock()
+
+				if isFlacMode {
+					flacBytes, err := flacEnc.TranscodeFragment(buf)
+					if err != nil {
+						setErr(fmt.Errorf("分片 %d 转码 FLAC 失败: %w", curIdx, err))
+						break
+					}
+					if len(flacBytes) > 0 {
+						if _, err := bw.Write(flacBytes); err != nil {
+							setErr(err)
+							break
+						}
+						bytesWritten += int64(len(flacBytes))
+					}
+				} else {
+					if _, err := bw.Write(buf); err != nil {
+						setErr(err)
+						break
+					}
+					bytesWritten += int64(len(buf))
+				}
+				break
+			}
+			if pipeCtx.Err() != nil {
+				winMu.Unlock()
+				break
+			}
+			winCond.Wait()
+		}
+		if pipeCtx.Err() != nil {
+			break
+		}
+	}
+
+	workerWg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := pipeCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := bw.Flush(); err != nil {
+		return nil, err
+	}
+	if isFlacMode {
+		finalInfo := flacEnc.FinishStreamInfo()
+		if _, err := outFile.WriteAt(finalInfo[:], 8); err != nil {
+			return nil, fmt.Errorf("回写 FLAC STREAMINFO 失败: %w", err)
+		}
+	}
+	if err := outFile.Close(); err != nil {
+		return nil, err
+	}
+
+	success = true
+	sendProgress("decrypt", true)
+	return &AudioDownloadResult{
+		OutputPath:   opts.OutputPath,
+		IsFlac:       isFlacMode,
+		BytesWritten: bytesWritten,
+		AlacRepaired: int(repairedN.Load()),
+	}, nil
+}
