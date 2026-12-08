@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"main/internal/core"
+	"main/internal/media"
 	"main/internal/utils"
-	"main/utils/runv14"
 	"main/utils/structs"
 	"os"
 	"regexp"
@@ -212,13 +212,16 @@ func (pui *ProgressUI) UpdateProgress(trackIndex int, percentage int, speedBPS f
 	}
 }
 
-func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan runv14.ProgressUpdate, accountName string) {
+func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan media.ProgressUpdate, accountName string) {
 	pui.mu.Lock()
 	bs, ok := pui.bars[trackIndex]
 	pui.mu.Unlock()
 
 	if !ok {
-		go func() { for range progressChan {} }()
+		go func() {
+			for range progressChan {
+			}
+		}()
 		return
 	}
 
@@ -236,22 +239,22 @@ func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan runv14.P
 
 			if p.Stage == "decrypt" {
 				if p.Percentage >= 100 {
-					bs.stateTxt = "元数据写入中"
+					bs.stateTxt = "封装写入完成"
 				} else if p.Percentage == 0 {
 					bs.stateTxt = "账号等待解密中"
 				} else {
-					bs.stateTxt = "账号解密中"
+					bs.stateTxt = "账号封装处理中"
 				}
 				bs.isDecrypt = true
 			} else {
 				bs.isDecrypt = false
 				if p.Percentage >= 100 {
-					bs.stateTxt = "账号等待解密中"
+					bs.stateTxt = "账号封装处理中"
 				} else {
-					bs.stateTxt = "下载中"
+					bs.stateTxt = "下载解密中"
 				}
 			}
-			bs.statusMu.Unlock() 
+			bs.statusMu.Unlock()
 
 			if p.Stage == "decrypt" {
 				if !hasStartedDecrypting {
@@ -268,6 +271,7 @@ func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan runv14.P
 		}
 	}()
 }
+
 func (pui *ProgressUI) SetDone(trackIndex int, status string) {
 	pui.mu.Lock()
 	bs, ok := pui.bars[trackIndex]

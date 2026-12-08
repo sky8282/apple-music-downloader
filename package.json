@@ -6,7 +6,7 @@
   "scripts": {
     "start": "electron .",
     "build": "electron-builder",
-    "build:mac": "electron-builder --mac --arm64 --dir",
+    "build:mac": "electron-builder --mac --arm64 --dir && rm -f dist/builder-debug.yml dist/builder-effective-config.yaml",
     "build:win": "electron-builder --win --x64 && rm -rf dist/win-unpacked && rm -f dist/builder-debug.yml dist/builder-effective-config.yaml dist/*.blockmap && mkdir -p dist/win-x64 && mv dist/*.exe dist/win-x64/"
   },
   "dependencies": {},

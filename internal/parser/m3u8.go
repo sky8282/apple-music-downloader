@@ -1,14 +1,12 @@
 package parser
 
 import (
-	"bufio"
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"main/internal/core"
 	"main/utils/structs"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,7 +19,6 @@ import (
 	"github.com/olekukonko/tablewriter"
 )
 
-// ExtractMvAudio extracts the best audio stream URL from a music video's master m3u8
 func ExtractMvAudio(c string) (string, error) {
 	MediaUrl, err := url.Parse(c)
 	if err != nil {
@@ -92,38 +89,36 @@ func ExtractMvAudio(c string) (string, error) {
 	return audioStreams[0].URL, nil
 }
 
-// CheckM3u8 retrieves the m3u8 URL from a connected device
-func CheckM3u8(b string, f string, account *structs.Account) (string, error) {
-	var EnhancedHls string
-	if core.Config.GetM3u8FromDevice {
-		adamID := b
-		conn, err := net.Dial("tcp", account.GetM3u8Port)
-		if err != nil {
-			return "none", err
-		}
-		defer conn.Close()
-
-		adamIDBuffer := []byte(adamID)
-		lengthBuffer := []byte{byte(len(adamIDBuffer))}
-
-		_, err = conn.Write(lengthBuffer)
-		if err != nil {
-			return "none", err
-		}
-		_, err = conn.Write(adamIDBuffer)
-		if err != nil {
-			return "none", err
-		}
-		response, err := bufio.NewReader(conn).ReadBytes('\n')
-		if err != nil {
-			return "none", err
-		}
-		response = bytes.TrimSpace(response)
-		if len(response) > 0 {
-			EnhancedHls = string(response)
+func CheckM3u8(adamID string, _ string, account *structs.Account) (string, error) {
+	if !core.Config.GetM3u8FromDevice || core.WrapperClient == nil {
+		return "", nil
+	}
+	var addrs []string
+	if account != nil && strings.TrimSpace(account.ListenPort) != "" {
+		addrs = append(addrs, account.ListenPort)
+	}
+	if core.Config.GlobalDecryption {
+		for _, acc := range core.Config.Accounts {
+			p := strings.TrimSpace(acc.ListenPort)
+			if p == "" {
+				continue
+			}
+			dup := false
+			for _, a := range addrs {
+				if a == p {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				addrs = append(addrs, p)
+			}
 		}
 	}
-	return EnhancedHls, nil
+	if len(addrs) == 0 {
+		return "", errors.New("no wrapper listen-port configured")
+	}
+	return core.WrapperClient.CheckM3U8(context.Background(), addrs, adamID)
 }
 
 func formatAvailability(available bool, quality string) string {
@@ -133,7 +128,6 @@ func formatAvailability(available bool, quality string) string {
 	return quality
 }
 
-// ExtractMedia extracts the best media stream URL and quality info from a master m3u8
 func ExtractMedia(b string, more_mode bool) (string, string, string, error) {
 	masterUrl, err := url.Parse(b)
 	if err != nil {
@@ -277,10 +271,12 @@ func ExtractMedia(b string, more_mode bool) (string, string, string, error) {
 			if variant.Codecs == "mp4a.40.2" {
 				aacregex := regexp.MustCompile(`audio-stereo-\d+`)
 				replaced := aacregex.ReplaceAllString(variant.Audio, "aac")
-				if replaced == *core.Aac_type {
+				if replaced == *core.Aac_type || *core.Aac_type == "aac-lc" {
 					streamUrl, _ = masterUrl.Parse(variant.URI)
 					split := strings.Split(variant.Audio, "-")
-					qualityForFilename = fmt.Sprintf("%s kbps", split[2])
+					if len(split) >= 3 {
+						qualityForFilename = fmt.Sprintf("%s kbps", split[2])
+					}
 					break
 				}
 			}
@@ -307,7 +303,6 @@ func ExtractMedia(b string, more_mode bool) (string, string, string, error) {
 	return streamUrl.String(), qualityForFilename, qualityForDisplay, nil
 }
 
-// ExtractVideo extracts the best video stream URL from a master m3u8
 func ExtractVideo(c string) (string, error) {
 	MediaUrl, err := url.Parse(c)
 	if err != nil {

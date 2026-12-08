@@ -1,6 +1,8 @@
 package structs
+
 type EditorialNotes struct {
 	Standard string `json:"standard"`
+	Short    string `json:"short"`
 }
 
 type Account struct {
@@ -8,22 +10,26 @@ type Account struct {
 	Storefront         string `yaml:"storefront"`
 	MediaUserToken     string `yaml:"media-user-token"`
 	AuthorizationToken string `yaml:"authorization-token"`
-	DecryptM3u8Port    string `yaml:"decrypt-m3u8-port"`
-	GetM3u8Port        string `yaml:"get-m3u8-port"`
-	GetAccountPort     string `yaml:"get-account-port"`
-    KeyServer          string `yaml:"key-server"`
-    TemplateDecrypt    bool   `yaml:"template-decrypt"`
+	ListenPort         string `yaml:"listen-port"`
 }
 
 type ConfigSet struct {
 	Accounts                []Account `yaml:"accounts"`
 	Language                string    `yaml:"language"`
-	SaveLrcFile             bool      `yaml:"save-lrc-file"`
-	LrcType                 string    `yaml:"lrc-type"`
-	LrcFormat               string    `yaml:"lrc-format"`
+	AlacToFlac              bool      `yaml:"alac-to-flac"`
+	DeviceID                string    `yaml:"device-id"`
+	RinhaPython             string    `yaml:"rinha-python"`
+	RinhaWorkerScript       string    `yaml:"rinha-worker-script"`
+	LyricLang               string    `yaml:"lyric-lang"`
+	LyricAPI                string    `yaml:"lyric-api"`
+	SaveLocalLyrics         bool      `yaml:"save-local-lyrics"`
+	SaveLyrics              []string  `yaml:"save-lyrics"`
+	EmbedLyricsSwitch       bool      `yaml:"embed-lyrics-switch"`
+	EmbedLyrics             string    `yaml:"embed-lyrics"`
+	EnableTranslation       bool      `yaml:"enable-translation"`
+	DefaultLyricStorefront  string    `yaml:"default-lyric-storefront"`
 	SaveAnimatedArtwork     bool      `yaml:"save-animated-artwork"`
 	EmbyAnimatedArtwork     bool      `yaml:"emby-animated-artwork"`
-	EmbedLrc                bool      `yaml:"embed-lrc"`
 	EmbedCover              bool      `yaml:"embed-cover"`
 	SaveArtistCover         bool      `yaml:"save-artist-cover"`
 	CoverSize               string    `yaml:"cover-size"`
@@ -57,31 +63,13 @@ type ConfigSet struct {
 	BufferSizeKB            int       `yaml:"BufferSizeKB"`
 	NetworkReadBufferKB     int       `yaml:"NetworkReadBufferKB"`
 	MaxPathLength           int       `yaml:"max-path-length"`
-	DefaultLyricStorefront  string    `yaml:"default-lyric-storefront"`
 	DownloadVideos          bool      `yaml:"download-videos"`
-	FfmpegFix               bool      `yaml:"ffmpeg-fix"`
-    FfmpegCheckArgs         string    `yaml:"ffmpeg-check-args"`
-    FfmpegEncodeArgs        string    `yaml:"ffmpeg-encode-args"`
 	TxtDownloadThreads      int       `yaml:"txtDownloadThreads"`
 	QobuzUsername           string    `yaml:"qobuz-username"`
 	QobuzPassword           string    `yaml:"qobuz-password"`
 	EnableCdnOverride       bool      `yaml:"enable-cdn-override"`
 	CdnIp                   string    `yaml:"cdn-ip"`
 	GlobalDecryption        bool      `yaml:"global-decryption"`
-	EnableTranslation       bool      `yaml:"enable-translation"`
-    TranslationLanguage     string    `yaml:"translation-language"`
-    TranslationTarget       string    `yaml:"translation-target"`
-    TranslatorProvider      string    `yaml:"translator-provider"`
-    Tencent                 TencentConfig   `yaml:"tencent"`
-    DeepL                   DeepLConfig     `yaml:"deepl"`
-    Microsoft               MicrosoftConfig `yaml:"microsoft"`
-    Google                  GoogleConfig    `yaml:"google"`
-    LibreTranslate          LibreTranslateConfig `json:"libre_translate" yaml:"libre_translate"`
-}
-
-type LibreTranslateConfig struct {
-    Url    string `json:"url" yaml:"url"`
-    ApiKey string `json:"api_key" yaml:"api_key"`
 }
 
 type Counter struct {
@@ -92,34 +80,14 @@ type Counter struct {
 	Total       int
 }
 
-type TencentConfig struct {
-    SecretId  string `yaml:"secret-id"`
-    SecretKey string `yaml:"secret-key"`
-    Region    string `yaml:"region"`
-}
-
-type DeepLConfig struct {
-    AuthKey string `yaml:"auth-key"`
-    IsPro   bool   `yaml:"is-pro"`
-}
-
-type MicrosoftConfig struct {
-    Key    string `yaml:"key"`
-    Region string `yaml:"region"`
-}
-
-type GoogleConfig struct {
-    ApiKey string `yaml:"api-key"`
-}
-
 type ApiResult struct {
 	Data []SongData `json:"data"`
 }
 
 type SongAttributes struct {
-	ArtistName    string   `json:"artistName"`
-	DiscNumber    int      `json:"discNumber"`
-	GenreNames    []string `json:"genreNames"`
+	ArtistName        string   `json:"artistName"`
+	DiscNumber        int      `json:"discNumber"`
+	GenreNames        []string `json:"genreNames"`
 	ExtendedAssetUrls struct {
 		EnhancedHls string `json:"enhancedHls"`
 	} `json:"extendedAssetUrls"`
@@ -132,6 +100,11 @@ type SongAttributes struct {
 	AlbumName            string `json:"albumName"`
 	TrackNumber          int    `json:"trackNumber"`
 	ComposerName         string `json:"composerName"`
+	WorkName             string `json:"workName"`
+	MovementName         string `json:"movementName"`
+	AudioLocale          string `json:"audioLocale"`
+	RecordLabel          string `json:"recordLabel"`
+	DurationInMillis     int    `json:"durationInMillis"`
 }
 
 type AlbumAttributes struct {
@@ -149,6 +122,7 @@ type AlbumAttributes struct {
 	Upc                  string   `json:"upc"`
 	Copyright            string   `json:"copyright"`
 	IsCompilation        bool     `json:"isCompilation"`
+	AudioLocale          string   `json:"audioLocale"`
 }
 
 type SongData struct {
@@ -289,6 +263,10 @@ type TrackData struct {
 		TrackNumber  int    `json:"trackNumber"`
 		AudioLocale  string `json:"audioLocale"`
 		ComposerName string `json:"composerName"`
+		WorkName     string `json:"workName"`
+		MovementName string `json:"movementName"`
+		RecordLabel  string `json:"recordLabel"`
+		Attribution  string `json:"attribution"`
 	} `json:"attributes"`
 	Relationships struct {
 		Artists struct {
@@ -340,6 +318,8 @@ type AlbumData struct {
 		TrackCount  int    `json:"trackCount"`
 		Upc         string `json:"upc"`
 		URL         string `json:"url"`
+		AudioLocale string `json:"audioLocale"`
+		RecordLabel string `json:"recordLabel"`
 	}
 }
 
@@ -359,26 +339,27 @@ type AutoGenerated struct {
 				TextColor3 string `json:"textColor3"`
 				TextColor4 string `json:"textColor4"`
 			} `json:"artwork"`
-			ArtistName           string          `json:"artistName"`
-			IsSingle             bool            `json:"isSingle"`
-			URL                  string          `json:"url"`
-			IsComplete           bool            `json:"isComplete"`
-			GenreNames           []string        `json:"genreNames"`
-			TrackCount           int             `json:"trackCount"`
-			IsMasteredForItunes  bool            `json:"isMasteredForItunes"`
-			IsAppleDigitalMaster bool            `json:"isAppleDigitalMaster"`
-			ContentRating        string          `json:"contentRating"`
-			ReleaseDate          string          `json:"releaseDate"`
-			Name                 string          `json:"name"`
-			RecordLabel          string          `json:"recordLabel"`
-			Upc                  string          `json:"upc"`
-			AudioTraits          []string        `json:"audioTraits"`
-			Copyright            string          `json:"copyright"`
+			ArtistName           string   `json:"artistName"`
+			IsSingle             bool     `json:"isSingle"`
+			URL                  string   `json:"url"`
+			IsComplete           bool     `json:"isComplete"`
+			GenreNames           []string `json:"genreNames"`
+			TrackCount           int      `json:"trackCount"`
+			IsMasteredForItunes  bool     `json:"isMasteredForItunes"`
+			IsAppleDigitalMaster bool     `json:"isAppleDigitalMaster"`
+			ContentRating        string   `json:"contentRating"`
+			ReleaseDate          string   `json:"releaseDate"`
+			Name                 string   `json:"name"`
+			RecordLabel          string   `json:"recordLabel"`
+			Upc                  string   `json:"upc"`
+			AudioTraits          []string `json:"audioTraits"`
+			AudioLocale          string   `json:"audioLocale"`
+			Copyright            string   `json:"copyright"`
 			PlayParams           struct {
 				ID   string `json:"id"`
 				Kind string `json:"kind"`
 			} `json:"playParams"`
-			IsCompilation  bool            `json:"isCompilation"`
+			IsCompilation  bool `json:"isCompilation"`
 			EditorialVideo struct {
 				MotionTall struct {
 					Video string `json:"video"`
@@ -393,14 +374,18 @@ type AutoGenerated struct {
 					Video string `json:"video"`
 				} `json:"motionDetailSquare"`
 			} `json:"editorialVideo"`
-			// [新增功能] 在此添加 EditorialNotes 字段
-			// Added EditorialNotes field here.
 			EditorialNotes *EditorialNotes `json:"editorialNotes"`
 		} `json:"attributes"`
 		Relationships struct {
 			RecordLabels struct {
-				Href string        `json:"href"`
-				Data []interface{} `json:"data"`
+				Href string `json:"href"`
+				Data []struct {
+					ID         string `json:"id"`
+					Type       string `json:"type"`
+					Attributes struct {
+						Name string `json:"name"`
+					} `json:"attributes"`
+				} `json:"data"`
 			} `json:"record-labels"`
 			Artists struct {
 				Href string `json:"href"`
@@ -426,67 +411,9 @@ type AutoGenerated struct {
 }
 
 type AutoGeneratedTrack struct {
-	Href string `json:"href"`
-	Next string `json:"next"`
-	Data []struct {
-		ID         string `json:"id"`
-		Type       string `json:"type"`
-		Href       string `json:"href"`
-		Attributes struct {
-			Previews []struct {
-				URL string `json:"url"`
-			} `json:"previews"`
-			Artwork struct {
-				Width      int    `json:"width"`
-				Height     int    `json:"height"`
-				URL        string `json:"url"`
-				BgColor    string `json:"bgColor"`
-				TextColor1 string `json:"textColor1"`
-				TextColor2 string `json:"textColor2"`
-				TextColor3 string `json:"textColor3"`
-				TextColor4 string `json:"textColor4"`
-			} `json:"artwork"`
-			ArtistName           string   `json:"artistName"`
-			URL                  string   `json:"url"`
-			DiscNumber           int      `json:"discNumber"`
-			GenreNames           []string `json:"genreNames"`
-			HasTimeSyncedLyrics  bool     `json:"hasTimeSyncedLyrics"`
-			IsMasteredForItunes  bool     `json:"isMasteredForItunes"`
-			IsAppleDigitalMaster bool     `json:"isAppleDigitalMaster"`
-			ContentRating        string   `json:"contentRating"`
-			DurationInMillis     int      `json:"durationInMillis"`
-			ReleaseDate          string   `json:"releaseDate"`
-			Name                 string   `json:"name"`
-			Isrc                 string   `json:"isrc"`
-			AudioTraits          []string `json:"audioTraits"`
-			HasLyrics            bool     `json:"hasLyrics"`
-			AlbumName            string   `json:"albumName"`
-			PlayParams           struct {
-				ID   string `json:"id"`
-				Kind string `json:"kind"`
-			} `json:"playParams"`
-			TrackNumber  int    `json:"trackNumber"`
-			AudioLocale  string `json:"audioLocale"`
-			ComposerName string `json:"composerName"`
-		} `json:"attributes"`
-		Relationships struct {
-			Artists struct {
-				Href string `json:"href"`
-				Data []struct {
-					ID         string `json:"id"`
-					Type       string `json:"type"`
-					Href       string `json:"href"`
-					Attributes struct {
-						Name string `json:"name"`
-					} `json:"attributes"`
-				} `json:"data"`
-			} `json:"artists"`
-			Albums struct {
-				Href string      `json:"href"`
-				Data []AlbumData `json:"data"`
-			}
-		} `json:"relationships"`
-	} `json:"data"`
+	Href string      `json:"href"`
+	Next string      `json:"next"`
+	Data []TrackData `json:"data"`
 }
 
 type AutoGeneratedArtist struct {
@@ -618,9 +545,9 @@ type StationRespData struct {
 			Height int    `json:"height"`
 			URL    string `json:"url"`
 		} `json:"artwork"`
-		IsLive bool   `json:"isLive"`
-		Name   string `json:"name"`
-		URL    string `json:"url"`
+		IsLive     bool   `json:"isLive"`
+		Name       string `json:"name"`
+		URL        string `json:"url"`
 		PlayParams struct {
 			ID          string `json:"id"`
 			Kind        string `json:"kind"`

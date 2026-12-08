@@ -7,15 +7,16 @@ import (
 	"log"
 	"net/url"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/spf13/pflag"
 	"main/internal/api"
 	"main/internal/core"
 	"main/internal/downloader"
 	"main/internal/parser"
+
+	"github.com/spf13/pflag"
 )
 
 var jsonOutput bool
@@ -59,15 +60,8 @@ func handleSingleMV(urlRaw string) {
 		core.SharedLock.Unlock()
 		if jsonOutput {
 			printJSONError("MV 下载失败: media-user-token 无效")
-		}
-		return
-	}
-	if _, err := exec.LookPath("mp4decrypt"); err != nil {
-		core.SharedLock.Lock()
-		core.Counter.Error++
-		core.SharedLock.Unlock()
-		if jsonOutput {
-			printJSONError("MV 下载失败: 未找到 mp4decrypt")
+		} else {
+			fmt.Println("MV 下载失败: media-user-token 无效")
 		}
 		return
 	}
@@ -312,8 +306,10 @@ func runDownloads(initialUrls []string, isBatch bool) {
 	semaphore := make(chan struct{}, numThreads)
 	totalTasks := len(finalUrls)
 
+	downloadStart := time.Now()
+
 	if !jsonOutput {
-		fmt.Printf("--- 开始下载任务 ---\n总数: %d, 并发数: %d\n--------------------\n", totalTasks, numThreads)
+		fmt.Printf("\n--- 开始下载任务 ---\n总数: %d, 并发数: %d\n--------------------\n", totalTasks, numThreads)
 	}
 
 	for i, urlToProcess := range finalUrls {
@@ -323,6 +319,11 @@ func runDownloads(initialUrls []string, isBatch bool) {
 	}
 
 	wg.Wait()
+
+	if !jsonOutput {
+		elapsed := time.Since(downloadStart).Round(10 * time.Millisecond)
+		fmt.Printf("\n下载完成，总耗时: %s\n", elapsed)
+	}
 }
 
 func main() {
@@ -358,27 +359,30 @@ func main() {
 		}
 		return
 	}
+	defer core.CloseWrapper()
 
 	if core.OutputPath != "" {
 		core.Config.AlacSaveFolder = core.OutputPath
 		core.Config.AtmosSaveFolder = core.OutputPath
 	}
 
-	token, err := api.GetToken()
-	if err != nil {
-		if len(core.Config.Accounts) > 0 && core.Config.Accounts[0].AuthorizationToken != "" && core.Config.Accounts[0].AuthorizationToken != "your-authorization-token" {
-			token = strings.Replace(core.Config.Accounts[0].AuthorizationToken, "Bearer ", "", -1)
-		} else {
-			errMsg := "获取开发者 token 失败。"
-			if jsonOutput {
-				printJSONError(errMsg)
+	if core.DeveloperToken == "" {
+		token, err := api.GetToken()
+		if err != nil {
+			if len(core.Config.Accounts) > 0 && core.Config.Accounts[0].AuthorizationToken != "" && core.Config.Accounts[0].AuthorizationToken != "your-authorization-token" {
+				token = strings.Replace(core.Config.Accounts[0].AuthorizationToken, "Bearer ", "", -1)
 			} else {
-				fmt.Println(errMsg)
+				errMsg := "获取开发者 token 失败。"
+				if jsonOutput {
+					printJSONError(errMsg)
+				} else {
+					fmt.Println(errMsg)
+				}
+				return
 			}
-			return
 		}
+		core.DeveloperToken = token
 	}
-	core.DeveloperToken = token
 
 	args := pflag.Args()
 	if len(args) == 0 {

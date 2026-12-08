@@ -10,7 +10,6 @@ import (
 	"main/internal/core"
 )
 
-// EnsureSafePath truncates path components to ensure the total path length does not exceed the limit
 func EnsureSafePath(basePath, artistDir, albumDir, fileName string) (string, string, string) {
 	truncate := func(s string, n int) string {
 		if n <= 0 {
@@ -62,7 +61,7 @@ func EnsureSafePath(basePath, artistDir, albumDir, fileName string) (string, str
 			continue
 		}
 
-		if len(albumDir) > 1 { // 至少保留一个字符
+		if len(albumDir) > 1 {
 			canShorten := len(albumDir)
 			shortenAmount := overage
 			if shortenAmount > canShorten {
@@ -72,7 +71,7 @@ func EnsureSafePath(basePath, artistDir, albumDir, fileName string) (string, str
 			continue
 		}
 
-		if len(artistDir) > 1 { // 至少保留一个字符
+		if len(artistDir) > 1 {
 			canShorten := len(artistDir)
 			shortenAmount := overage
 			if shortenAmount > canShorten {
@@ -88,7 +87,6 @@ func EnsureSafePath(basePath, artistDir, albumDir, fileName string) (string, str
 	return artistDir, albumDir, fileName
 }
 
-// IsInArray checks if a target integer is in an array of integers
 func IsInArray(arr []int, target int) bool {
 	for _, num := range arr {
 		if num == target {
@@ -98,7 +96,6 @@ func IsInArray(arr []int, target int) bool {
 	return false
 }
 
-// FileExists checks if a file exists at the given path
 func FileExists(path string) (bool, error) {
 	f, err := os.Stat(path)
 	if err == nil {
@@ -109,7 +106,6 @@ func FileExists(path string) (bool, error) {
 	return false, err
 }
 
-// FormatSpeed formats a download speed from bytes/sec to a human-readable string
 func FormatSpeed(bytesPerSecond float64) string {
 	if bytesPerSecond < 1024 {
 		return fmt.Sprintf("%.1f B/s", bytesPerSecond)
@@ -122,7 +118,6 @@ func FormatSpeed(bytesPerSecond float64) string {
 	return fmt.Sprintf("%.1f MB/s", mbps)
 }
 
-// Contains checks if a string slice contains a specific item
 func Contains(slice []string, item string) bool {
 	for _, v := range slice {
 		if v == item {
@@ -131,4 +126,3 @@ func Contains(slice []string, item string) bool {
 	}
 	return false
 }
-

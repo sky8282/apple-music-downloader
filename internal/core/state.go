@@ -1,16 +1,19 @@
 package core
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
+	"main/internal/wrapper"
 	"main/utils/structs"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/spf13/pflag"
@@ -39,7 +42,7 @@ var (
 	SharedLock     sync.Mutex
 	DeveloperToken string
 	MaxPathLength  int
-	KeyServer      string
+	WrapperClient  *wrapper.Client
 )
 
 type TrackStatus struct {
@@ -77,10 +80,63 @@ func InitFlags() {
 	Atmos_max = pflag.Int("atmos-max", 0, "Specify the max quality for download atmos")
 	Aac_type = pflag.String("aac-type", "aac", "Select AAC type, aac aac-binaural aac-downmix")
 	Mv_audio_type = pflag.String("mv-audio-type", "atmos", "Select MV audio type, atmos ac3 aac")
-	Mv_max = pflag.Int("mv-max", 1080, "Specify the max quality for download MV")
+	Mv_max = pflag.Int("mv-max", 0, "Specify the max quality for download MV")
 }
-	
 
+func CloseWrapper() {
+	if WrapperClient != nil {
+		WrapperClient.Close()
+	}
+}
+
+func parseCdnIPs() (audioIP, videoIP string) {
+	if !Config.EnableCdnOverride || strings.TrimSpace(Config.CdnIp) == "" {
+		return "", ""
+	}
+	if strings.Contains(Config.CdnIp, ",") {
+		parts := strings.Split(Config.CdnIp, ",")
+		audioIP = strings.TrimSpace(parts[0])
+		if len(parts) > 1 {
+			videoIP = strings.TrimSpace(parts[1])
+		}
+		return audioIP, videoIP
+	}
+	ip := strings.TrimSpace(Config.CdnIp)
+	return ip, ip
+}
+
+func NewMediaHTTPClient() *http.Client {
+	audioIP, videoIP := parseCdnIPs()
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err == nil {
+				lowerHost := strings.ToLower(host)
+				if audioIP != "" && strings.Contains(lowerHost, "aod.itunes.apple.com") {
+					addr = net.JoinHostPort(audioIP, port)
+				} else if videoIP != "" && strings.Contains(lowerHost, "mvod.itunes.apple.com") {
+					addr = net.JoinHostPort(videoIP, port)
+				}
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   120 * time.Second,
+	}
+}
 
 func LoadConfig(configPath string) error {
 	if configPath == "" {
@@ -105,72 +161,34 @@ func LoadConfig(configPath string) error {
 		return errors.New(red("配置错误: 'accounts' 列表为空，请在 config.yaml 中至少配置一个账户"))
 	}
 
-	if Config.GetAccountFromDevice {
-		for i := range Config.Accounts {
-			port := Config.Accounts[i].GetAccountPort
-			if port != "" {
-				resp, err := http.Get("http://" + port)
-				if err != nil {
-					fmt.Printf("获取账号 [%s] 信息失败: %v\n", Config.Accounts[i].Name, err)
-					continue
-				}
-				var data map[string]string
-				if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-					fmt.Printf("解析账号 [%s] 响应失败: %v\n", Config.Accounts[i].Name, err)
-				} else if data["music_token"] != "" {
-					Config.Accounts[i].MediaUserToken = data["music_token"]
-					fmt.Printf("成功自动获取账号 [%s] 的 media-user-token\n", Config.Accounts[i].Name)
-				}
-				resp.Body.Close()
-			}
-		}
-	}
-
 	if Config.TxtDownloadThreads <= 0 {
 		Config.TxtDownloadThreads = 5
 		fmt.Println(green("配置文件中未设置 'txtDownloadThreads'，自动设为默认值 5"))
 	}
-
 	if Config.BufferSizeKB <= 0 {
 		Config.BufferSizeKB = 4096
-		fmt.Println(green("配置文件中未设置 'BufferSizeKB'，自动设为默认值 4096KB (4MB)"))
 	}
-
 	if Config.NetworkReadBufferKB <= 0 {
 		Config.NetworkReadBufferKB = 4096
-		fmt.Println(green("配置文件中未设置 'NetworkReadBufferKB'，自动设为默认值 4096KB (4MB)"))
+	}
+	if strings.TrimSpace(Config.LyricLang) == "" {
+		Config.LyricLang = "cn"
+	}
+	if strings.TrimSpace(Config.EmbedLyrics) == "" {
+		Config.EmbedLyrics = "lrc"
+	}
+	if len(Config.SaveLyrics) == 0 {
+		Config.SaveLyrics = []string{"ttml", "lrc"}
+	}
+	if Config.LimitMax <= 0 {
+		Config.LimitMax = 200
 	}
 
-	fmt.Printf("%s : %s\n", green("全区域账号解密"), red(Config.GlobalDecryption))
+	fmt.Printf("%s : %s\n", green("\n全区域账号解密"), red(Config.GlobalDecryption))
+	fmt.Printf("%s : %s\n", green("ALAC 本地纯 Go 转 FLAC"), red(Config.AlacToFlac))
 
-    var currentAccount *structs.Account
-
-    for _, arg := range os.Args {
-        if strings.Contains(arg, "music.apple.com") {
-            re := regexp.MustCompile(`music\.apple\.com/([^/]+)/`)
-            matches := re.FindStringSubmatch(arg)
-
-            if len(matches) > 1 {
-                currentAccount, _ = GetAccountForStorefront(matches[1])
-            }
-            break
-        }
-    }
-
-    if currentAccount != nil && currentAccount.TemplateDecrypt {
-        fmt.Printf(
-            "%s : %s\n",
-            green("外部下发密钥"),
-            //red("开启 (KeyServer: "+currentAccount.KeyServer+")"),
-            red("true"),
-        )
-    } else if currentAccount != nil {
-        fmt.Printf(
-            "%s : %s\n",
-            green("外部解密(Wrapper)"),
-            red("关闭 (使用本地解密)"),
-        )
-    }
+	WrapperClient = wrapper.NewClient(Config.DeviceID, Config.RinhaPython, Config.RinhaWorkerScript)
+	go WrapperClient.Warmup(context.Background())
 
 	useAutoDetect := true
 	if Config.MaxPathLength > 0 {
@@ -200,18 +218,34 @@ func LoadConfig(configPath string) error {
 		}
 	}
 
-	if Config.EnableCdnOverride && Config.CdnIp != "" {
-		var audioCdnIp, mvCdnIp string
-		if strings.Contains(Config.CdnIp, ",") {
-			parts := strings.Split(Config.CdnIp, ",")
-			audioCdnIp = strings.TrimSpace(parts[0])
-			if len(parts) > 1 {
-				mvCdnIp = strings.TrimSpace(parts[1])
+	if Config.GetAccountFromDevice {
+		for i := range Config.Accounts {
+			port := strings.TrimSpace(Config.Accounts[i].ListenPort)
+			if port == "" {
+				continue
 			}
-		} else {
-			audioCdnIp = Config.CdnIp
-			mvCdnIp = Config.CdnIp
+			tokRes, err := WrapperClient.FetchTokens(context.Background(), port)
+			if err != nil {
+				fmt.Printf(green("获取账号")+" ["+red("%s")+"] "+green("信息失败:")+" "+red("%v")+"\n", Config.Accounts[i].Name, err)
+				continue
+			}
+			if tokRes.MusicToken != "" {
+				Config.Accounts[i].MediaUserToken = tokRes.MusicToken
+				fmt.Printf(green("账号区域")+" : "+red("%s")+" "+green("获取 media-user-token")+" "+red("成功\n"), Config.Accounts[i].Name)
+			}
+			if DeveloperToken == "" && tokRes.Raw != nil {
+				for _, k := range []string{"bearer_token", "developer_token", "token", "developerToken"} {
+					if rawTok, ok := tokRes.Raw[k].(string); ok && strings.Contains(rawTok, "eyJ") {
+						DeveloperToken = strings.TrimSpace(rawTok)
+						break
+					}
+				}
+			}
 		}
+	}
+
+	if Config.EnableCdnOverride && Config.CdnIp != "" {
+		audioCdnIp, mvCdnIp := parseCdnIPs()
 
 		showAudio := true
 		showVideo := true
@@ -260,6 +294,9 @@ func LoadConfig(configPath string) error {
 	if Config.AtmosMax <= 0 {
 		Config.AtmosMax = 2768
 	}
+	if Config.MVMax <= 0 {
+		Config.MVMax = 2160
+	}
 
 	if *Alac_max == 0 {
 		Alac_max = &Config.AlacMax
@@ -267,13 +304,13 @@ func LoadConfig(configPath string) error {
 	if *Atmos_max == 0 {
 		Atmos_max = &Config.AtmosMax
 	}
-	if *Aac_type == "aac" {
+	if *Aac_type == "aac" && Config.AacType != "" {
 		Aac_type = &Config.AacType
 	}
-	if *Mv_audio_type == "atmos" {
+	if *Mv_audio_type == "atmos" && Config.MVAudioType != "" {
 		Mv_audio_type = &Config.MVAudioType
 	}
-	if *Mv_max == 1080 {
+	if *Mv_max == 0 {
 		Mv_max = &Config.MVMax
 	}
 	return nil
