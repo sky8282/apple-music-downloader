@@ -41,8 +41,59 @@ type MVDownloadOptions struct {
 	OutputPath     string
 	Metadata       media.MP4Metadata
 	CoverBytes     []byte
-	HTTPClient     *http.Client
-	Progress       chan<- media.ProgressUpdate
+	HTTPClient         *http.Client
+	Progress           chan<- media.ProgressUpdate
+	WebPlaybackFetcher func(ctx context.Context, adamID string) ([]byte, error)
+	LicenseFetcher     func(ctx context.Context, adamID, challengeB64, uri, drmType string) (string, error)
+}
+
+func parseWebPlaybackMasterURL(raw []byte) (string, error) {
+	var parsed struct {
+		HLSPlaylistURL string `json:"hls-playlist-url"`
+		URL            string `json:"url"`
+		M3U8           string `json:"m3u8"`
+		SongList       []struct {
+			HLSPlaylistURL string `json:"hls-playlist-url"`
+			Assets         []struct {
+				Flavor string `json:"flavor"`
+				URL    string `json:"URL"`
+			} `json:"assets"`
+		} `json:"songList"`
+		CustomerMessage string `json:"customerMessage"`
+		FailureType     string `json:"failureType"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	if u := strings.TrimSpace(parsed.HLSPlaylistURL); u != "" {
+		return u, nil
+	}
+	if u := strings.TrimSpace(parsed.M3U8); u != "" {
+		return u, nil
+	}
+	if u := strings.TrimSpace(parsed.URL); u != "" && strings.Contains(strings.ToLower(u), ".m3u8") {
+		return u, nil
+	}
+	if len(parsed.SongList) > 0 {
+		if u := strings.TrimSpace(parsed.SongList[0].HLSPlaylistURL); u != "" {
+			return u, nil
+		}
+		for _, a := range parsed.SongList[0].Assets {
+			if strings.Contains(strings.ToLower(a.URL), ".m3u8") {
+				return a.URL, nil
+			}
+		}
+		if len(parsed.SongList[0].Assets) > 0 && parsed.SongList[0].Assets[0].URL != "" {
+			return parsed.SongList[0].Assets[0].URL, nil
+		}
+	}
+	if parsed.CustomerMessage != "" {
+		return "", errors.New(parsed.CustomerMessage)
+	}
+	if parsed.FailureType != "" {
+		return "", errors.New(parsed.FailureType)
+	}
+	return "", errors.New("webPlayback 未返回可用资源")
 }
 
 func FetchMVWebPlaybackMaster(ctx context.Context, client *http.Client, adamID, storefront, devToken, mut, lang string) (string, error) {
@@ -178,7 +229,7 @@ func requestAppleWebLicense(ctx context.Context, client *http.Client, targetURL 
 	return out, nil
 }
 
-func acquirePlayReadyKey(ctx context.Context, client *http.Client, prCDM *PlayReadyCDM, adamID, prURI, keyServerURL, devToken, mut string) ([16]byte, error) {
+func acquirePlayReadyKey(ctx context.Context, client *http.Client, prCDM *PlayReadyCDM, adamID, prURI, keyServerURL, devToken, mut string, licenseFetcher func(ctx context.Context, adamID, challengeB64, uri, drmType string) (string, error)) ([16]byte, error) {
 	var zero [16]byte
 	wrmHeader, err := ParsePlayReadyPSSH(prURI)
 	if err != nil {
@@ -197,7 +248,13 @@ func acquirePlayReadyKey(ctx context.Context, client *http.Client, prCDM *PlayRe
 	challengeB64 := Base64Encode([]byte(challengeXML))
 
 	var licenseB64 string
-	if keyServerURL != "" {
+	if len(mut) <= 50 && licenseFetcher != nil {
+		lic, err := licenseFetcher(ctx, adamID, challengeB64, prURI, "pr")
+		if err != nil {
+			return zero, err
+		}
+		licenseB64 = lic
+	} else if keyServerURL != "" {
 		format := StationLicenseFormat(keyServerURL)
 		body := BuildStationLicenseBody(format, adamID, challengeB64, prURI, "playready", nil)
 		respMap, err := requestAppleWebLicense(ctx, client, keyServerURL, body, devToken, mut)
@@ -219,13 +276,21 @@ func acquirePlayReadyKey(ctx context.Context, client *http.Client, prCDM *PlayRe
 		}
 		respMap, err := requestAppleWebLicense(ctx, client, appleMVLicenseURL, reqBody, devToken, mut)
 		if err != nil {
-			return zero, err
+			if licenseFetcher != nil {
+				if lic, wErr := licenseFetcher(ctx, adamID, challengeB64, prURI, "pr"); wErr == nil && lic != "" {
+					licenseB64 = lic
+				}
+			}
+			if licenseB64 == "" {
+				return zero, err
+			}
+		} else {
+			lic, _ := respMap["license"].(string)
+			if lic == "" {
+				return zero, fmt.Errorf("PlayReady 响应缺少 license: %v", respMap)
+			}
+			licenseB64 = lic
 		}
-		lic, _ := respMap["license"].(string)
-		if lic == "" {
-			return zero, fmt.Errorf("PlayReady 响应缺少 license: %v", respMap)
-		}
-		licenseB64 = lic
 	}
 
 	licenseXML, err := Base64DecodeStrict(licenseB64)
@@ -242,7 +307,7 @@ func acquirePlayReadyKey(ctx context.Context, client *http.Client, prCDM *PlayRe
 	return keys[0].Key, nil
 }
 
-func acquireWidevineKey(ctx context.Context, client *http.Client, wvCDM *WidevineCDM, adamID, wvURI, kidHex, keyServerURL, devToken, mut string) ([16]byte, error) {
+func acquireWidevineKey(ctx context.Context, client *http.Client, wvCDM *WidevineCDM, adamID, wvURI, kidHex, keyServerURL, devToken, mut string, licenseFetcher func(ctx context.Context, adamID, challengeB64, uri, drmType string) (string, error)) ([16]byte, error) {
 	var zero [16]byte
 	var cencHeader []byte
 	var kidBytes []byte
@@ -346,23 +411,36 @@ func acquireWidevineKey(ctx context.Context, client *http.Client, wvCDM *Widevin
 
 	var licenseB64 string
 	var lastErr error
-	for _, at := range attempts {
-		respMap, reqErr := requestAppleWebLicense(ctx, client, at.url, at.body, devToken, mut)
-		if reqErr != nil {
-			lastErr = reqErr
-			continue
+	if len(mut) <= 50 && licenseFetcher != nil {
+		lic, err := licenseFetcher(ctx, adamID, challengeB64, reqURI, "wv")
+		if err != nil {
+			return zero, err
 		}
-		if at.format != "" {
-			if lic, exErr := ExtractStationLicense(at.format, respMap); exErr == nil && lic != "" {
+		licenseB64 = lic
+	} else {
+		for _, at := range attempts {
+			respMap, reqErr := requestAppleWebLicense(ctx, client, at.url, at.body, devToken, mut)
+			if reqErr != nil {
+				lastErr = reqErr
+				continue
+			}
+			if at.format != "" {
+				if lic, exErr := ExtractStationLicense(at.format, respMap); exErr == nil && lic != "" {
+					licenseB64 = lic
+					break
+				}
+			}
+			if lic, _ := respMap["license"].(string); lic != "" {
 				licenseB64 = lic
 				break
 			}
+			lastErr = fmt.Errorf("Widevine 响应缺少 license: %v", respMap)
 		}
-		if lic, _ := respMap["license"].(string); lic != "" {
-			licenseB64 = lic
-			break
+		if licenseB64 == "" && licenseFetcher != nil {
+			if lic, wErr := licenseFetcher(ctx, adamID, challengeB64, reqURI, "wv"); wErr == nil && lic != "" {
+				licenseB64 = lic
+			}
 		}
-		lastErr = fmt.Errorf("Widevine 响应缺少 license: %v", respMap)
 	}
 	if licenseB64 == "" {
 		return zero, lastErr
@@ -475,9 +553,9 @@ func prepareTrack(
 			if wvTarget == "" {
 				wvTarget = sp.fpURI
 			}
-			gotKey, keyErr = acquireWidevineKey(ctx, client, wvCDM, cleanAdamID, wvTarget, kidHex, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken)
+			gotKey, keyErr = acquireWidevineKey(ctx, client, wvCDM, cleanAdamID, wvTarget, kidHex, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken, opts.LicenseFetcher)
 			if keyErr != nil && sp.prURI != "" {
-				gotKey, keyErr = acquirePlayReadyKey(ctx, client, prCDM, cleanAdamID, sp.prURI, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken)
+				gotKey, keyErr = acquirePlayReadyKey(ctx, client, prCDM, cleanAdamID, sp.prURI, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken, opts.LicenseFetcher)
 			}
 		} else {
 			prURI := sp.prURI
@@ -485,7 +563,7 @@ func prepareTrack(
 				prURI, _ = CreatePlayReadyObjectURI(kidHex)
 			}
 			if prURI != "" {
-				gotKey, keyErr = acquirePlayReadyKey(ctx, client, prCDM, opts.AdamID, prURI, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken)
+				gotKey, keyErr = acquirePlayReadyKey(ctx, client, prCDM, opts.AdamID, prURI, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken, opts.LicenseFetcher)
 			} else {
 				keyErr = errors.New("no PlayReady URI")
 			}
@@ -494,9 +572,11 @@ func prepareTrack(
 				if wvTarget == "" {
 					wvTarget = sp.fpURI
 				}
-				if wvKey, wvErr := acquireWidevineKey(ctx, client, wvCDM, opts.AdamID, wvTarget, kidHex, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken); wvErr == nil {
+				if wvKey, wvErr := acquireWidevineKey(ctx, client, wvCDM, opts.AdamID, wvTarget, kidHex, opts.KeyServerURL, opts.DeveloperToken, opts.MediaUserToken, opts.LicenseFetcher); wvErr == nil {
 					gotKey = wvKey
 					keyErr = nil
+				} else {
+					keyErr = fmt.Errorf("PlayReady: %v; Widevine: %v", keyErr, wvErr)
 				}
 			}
 		}
@@ -564,9 +644,28 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 
 	masterURL := strings.TrimSpace(opts.MasterURL)
 	if masterURL == "" {
-		masterURL, err = FetchMVWebPlaybackMaster(ctx, client, opts.AdamID, opts.Storefront, opts.DeveloperToken, opts.MediaUserToken, opts.Language)
-		if err != nil {
-			return err
+		if len(opts.MediaUserToken) <= 50 && opts.WebPlaybackFetcher != nil {
+			rawWP, wpErr := opts.WebPlaybackFetcher(ctx, opts.AdamID)
+			if wpErr != nil {
+				return fmt.Errorf("wrapper /webplayback 失败: %w", wpErr)
+			}
+			masterURL, err = parseWebPlaybackMasterURL(rawWP)
+			if err != nil {
+				return err
+			}
+		} else {
+			masterURL, err = FetchMVWebPlaybackMaster(ctx, client, opts.AdamID, opts.Storefront, opts.DeveloperToken, opts.MediaUserToken, opts.Language)
+			if err != nil && opts.WebPlaybackFetcher != nil {
+				if rawWP, wpErr := opts.WebPlaybackFetcher(ctx, opts.AdamID); wpErr == nil {
+					if u, pErr := parseWebPlaybackMasterURL(rawWP); pErr == nil && u != "" {
+						masterURL = u
+						err = nil
+					}
+				}
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 

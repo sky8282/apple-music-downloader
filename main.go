@@ -54,7 +54,16 @@ func handleSingleMV(urlRaw string) {
 	core.SharedLock.Lock()
 	core.Counter.Total++
 	core.SharedLock.Unlock()
-	if len(accountForMV.MediaUserToken) <= 50 {
+	hasWrapper := strings.TrimSpace(accountForMV.ListenPort) != ""
+	if !hasWrapper && core.Config.GlobalDecryption {
+		for _, acc := range core.Config.Accounts {
+			if strings.TrimSpace(acc.ListenPort) != "" {
+				hasWrapper = true
+				break
+			}
+		}
+	}
+	if len(accountForMV.MediaUserToken) <= 50 && !hasWrapper {
 		core.SharedLock.Lock()
 		core.Counter.Error++
 		core.SharedLock.Unlock()

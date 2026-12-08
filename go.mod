@@ -1,8 +1,6 @@
 module main
 
-go 1.24.0
-
-toolchain go1.24.2
+go 1.26.0
 
 require (
 	github.com/grafov/m3u8 v0.11.1
@@ -24,6 +22,7 @@ require (
 )
 
 require (
+	github.com/AMDL-Web/amcore-go v0.1.3 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/acarl005/stripansi v0.0.0-20180116102854-5a71ef0e047d // indirect
 	github.com/clipperhouse/stringish v0.1.1 // indirect

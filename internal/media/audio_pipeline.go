@@ -416,8 +416,10 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		initRaw    []byte
 		fixedKey   []byte
 		fixedIV    []byte
+		fixedLite  *LiteTemplate
 		trackKey   []byte
 		trackIV    []byte
+		trackLite  *LiteTemplate
 		initErr    error
 		fixedErr   error
 		trackErr   error
@@ -473,14 +475,32 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		prepWg.Add(1)
 		go func() {
 			defer prepWg.Done()
-			fixedKey, fixedIV, fixedErr = opts.KeyResolver.ResolveAudioKey(ctx, pl.AdamID, audioFixedKeyURI)
+			ak, err := resolveAudioKey(ctx, opts.KeyResolver, pl.AdamID, audioFixedKeyURI)
+			if err != nil {
+				fixedErr = err
+				return
+			}
+			fixedKey = ak.Key
+			fixedIV = ak.IV
+			if len(ak.LiteTemplate) > 0 {
+				fixedLite, fixedErr = ParseLiteTemplate(ak.LiteTemplate)
+			}
 		}()
 	}
 	if needTrackKey {
 		prepWg.Add(1)
 		go func() {
 			defer prepWg.Done()
-			trackKey, trackIV, trackErr = opts.KeyResolver.ResolveAudioKey(ctx, pl.AdamID, pl.KeyURI)
+			ak, err := resolveAudioKey(ctx, opts.KeyResolver, pl.AdamID, pl.KeyURI)
+			if err != nil {
+				trackErr = err
+				return
+			}
+			trackKey = ak.Key
+			trackIV = ak.IV
+			if len(ak.LiteTemplate) > 0 {
+				trackLite, trackErr = ParseLiteTemplate(ak.LiteTemplate)
+			}
 		}()
 	}
 	prepWg.Wait()
@@ -631,10 +651,11 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 				}
 
 				var k, iv []byte
+				var lite *LiteTemplate
 				if piece.KeyKind == "fixed" {
-					k, iv = fixedKey, fixedIV
+					k, iv, lite = fixedKey, fixedIV, fixedLite
 				} else if piece.KeyKind == "track" && !isLinear {
-					k, iv = trackKey, trackIV
+					k, iv, lite = trackKey, trackIV, trackLite
 				}
 
 				fragDelta := totalDelta
@@ -644,8 +665,14 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 					fragForceSDI = false
 				}
 
-				if err := DecryptFragmentInPlace(raw, k, iv, protInfo.CryptBlocks, protInfo.SkipBlocks, fragDelta, fragForceSDI); err != nil {
-					setErr(fmt.Errorf("解密分片 %d 失败: %w", idx, err))
+				var decErr error
+				if lite != nil {
+					decErr = DecryptLiteFragmentInPlace(raw, lite, fragDelta, fragForceSDI)
+				} else {
+					decErr = DecryptFragmentInPlace(raw, k, iv, protInfo.CryptBlocks, protInfo.SkipBlocks, fragDelta, fragForceSDI)
+				}
+				if decErr != nil {
+					setErr(fmt.Errorf("解密分片 %d 失败: %w", idx, decErr))
 					return
 				}
 				if !isFlacMode && hasAlac {

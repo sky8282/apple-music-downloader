@@ -1,6 +1,7 @@
 package wrapper
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -19,9 +20,11 @@ import (
 )
 
 const (
-	wrapperM3U8Path  = "/m3u8"
-	wrapperKeyPath   = "/key"
-	wrapperTokenPath = "/token"
+	wrapperM3U8Path        = "/m3u8"
+	wrapperKeyPath         = "/key"
+	wrapperTokenPath       = "/token"
+	wrapperWebPlaybackPath = "/webplayback"
+	wrapperLicensePath     = "/license"
 )
 
 var (
@@ -30,13 +33,14 @@ var (
 )
 
 type KeyResult struct {
-	Mode       string
-	KeyHex     string
-	IVHex      string
-	KeyBytes   []byte
-	IVBytes    []byte
-	SkdURI     string
-	IsPrefetch bool
+	Mode         string
+	KeyHex       string
+	IVHex        string
+	KeyBytes     []byte
+	IVBytes      []byte
+	LiteTemplate []byte
+	SkdURI       string
+	IsPrefetch   bool
 }
 
 type TokenResult struct {
@@ -69,7 +73,16 @@ func NewClient(defaultDeviceID, pythonBin, rinhaScriptPath string) *Client {
 		defaultDeviceID = strings.TrimSpace(os.Getenv("WRAPPER_DEVICE_ID"))
 	}
 	tr := &http.Transport{
-		Proxy: nil,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			h := req.URL.Hostname()
+			if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+				return nil, nil
+			}
+			if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
+				return nil, nil
+			}
+			return http.ProxyFromEnvironment(req)
+		},
 		DialContext: (&net.Dialer{
 			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -118,6 +131,53 @@ func NormalizeBaseURL(addr string) string {
 		return "http://" + trimmed
 	}
 	return "http://127.0.0.1:" + trimmed
+}
+
+func prepareWrapperRequest(ctx context.Context, rawURL string) (*http.Request, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	var bearerKey string
+	if u.User != nil {
+		bearerKey = u.User.Username()
+		if pwd, ok := u.User.Password(); ok && bearerKey == "" {
+			bearerKey = pwd
+		}
+		u.User = nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if bearerKey != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerKey)
+	}
+	return req, nil
+}
+
+func prepareWrapperPostRequest(ctx context.Context, rawURL string, body []byte) (*http.Request, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	var bearerKey string
+	if u.User != nil {
+		bearerKey = u.User.Username()
+		if pwd, ok := u.User.Password(); ok && bearerKey == "" {
+			bearerKey = pwd
+		}
+		u.User = nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bearerKey != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerKey)
+	}
+	return req, nil
 }
 
 func pickMapStr(m map[string]any, keys ...string) string {
@@ -172,7 +232,7 @@ func decode16BytesHex(raw string) (string, []byte, bool) {
 			return strings.ToLower(clean), b, true
 		}
 	}
-	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 		if b, err := enc.DecodeString(s); err == nil && len(b) == 16 {
 			return hex.EncodeToString(b), b, true
 		}
@@ -188,7 +248,7 @@ func (c *Client) FetchTokens(ctx context.Context, addr string) (*TokenResult, er
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+wrapperTokenPath, nil)
+	req, err := prepareWrapperRequest(reqCtx, base+wrapperTokenPath)
 	if err != nil {
 		return nil, err
 	}
@@ -226,11 +286,11 @@ func (c *Client) FetchTokens(ctx context.Context, addr string) (*TokenResult, er
 }
 
 func (c *Client) resolveDeviceID(ctx context.Context, base string, root, outer map[string]any) string {
-	if did := pickMapStr(root, "device_id", "deviceId", "deviceID", "guid"); did != "" {
+	if did := pickMapStr(root, "device_id", "deviceId", "deviceID", "guid", "did", "deviceGuid", "device_guid"); did != "" {
 		c.deviceIDCache.Store(base, did)
 		return did
 	}
-	if did := pickMapStr(outer, "device_id", "deviceId", "deviceID", "guid"); did != "" {
+	if did := pickMapStr(outer, "device_id", "deviceId", "deviceID", "guid", "did", "deviceGuid", "device_guid"); did != "" {
 		c.deviceIDCache.Store(base, did)
 		return did
 	}
@@ -238,13 +298,14 @@ func (c *Client) resolveDeviceID(ctx context.Context, base string, root, outer m
 		return c.defaultDeviceID
 	}
 	if v, ok := c.deviceIDCache.Load(base); ok {
-		if s, ok := v.(string); ok && s != "" {
+		if s, ok := v.(string); ok {
 			return s
 		}
 	}
 	if tok, err := c.FetchTokens(ctx, base); err == nil && tok != nil && tok.DeviceID != "" {
 		return tok.DeviceID
 	}
+	c.deviceIDCache.Store(base, "")
 	return ""
 }
 
@@ -261,7 +322,7 @@ func (c *Client) CheckM3U8(ctx context.Context, addrs []string, adamID string) (
 		}
 		u := fmt.Sprintf("%s%s?adamId=%s", base, wrapperM3U8Path, url.QueryEscape(adamStr))
 		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+		req, err := prepareWrapperRequest(reqCtx, u)
 		if err != nil {
 			cancel()
 			lastErr = err
@@ -436,7 +497,7 @@ func (c *Client) fetchKeyFromAddrs(ctx context.Context, addrs []string, adamID, 
 			}
 			u := fmt.Sprintf("%s%s?%s", base, wrapperKeyPath, qs)
 			reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+			req, err := prepareWrapperRequest(reqCtx, u)
 			if err != nil {
 				cancel()
 				lastErr = err
@@ -476,7 +537,7 @@ func (c *Client) fetchKeyFromAddrs(ctx context.Context, addrs []string, adamID, 
 
 			root := unwrapDataMap(outer)
 
-			if rawKey := pickMapStr(root, "aesKey", "aes_key", "key"); rawKey != "" {
+			if rawKey := pickMapStr(root, "aesKey", "aes_key", "key", "contentKey", "content_key", "data"); rawKey != "" {
 				if keyHex, keyBytes, ok := decode16BytesHex(rawKey); ok {
 					rawIV := pickMapStr(root, "aesIv", "aes_iv", "iv")
 					ivHex, ivBytes, _ := decode16BytesHex(rawIV)
@@ -496,8 +557,40 @@ func (c *Client) fetchKeyFromAddrs(ctx context.Context, addrs []string, adamID, 
 				}
 			}
 
+			if root != nil && root["ctx"] != nil && root["state"] != nil {
+				tmplJSON, err := json.Marshal(root)
+				if err != nil {
+					lastErr = fmt.Errorf("序列化 Lite 模板失败: %w", err)
+					continue
+				}
+				outURI := pickMapStr(root, "keyUri", "skd_uri", "uri")
+				if outURI == "" {
+					outURI = skdURI
+				}
+				return &KeyResult{
+					Mode:         "lite",
+					LiteTemplate: tmplJSON,
+					SkdURI:       outURI,
+					IsPrefetch:   false,
+				}, nil
+			}
+
 			if ck := pickMapStr(root, "contentKey", "content_key", "ckc", "license"); ck != "" {
-				did := c.resolveDeviceID(ctx, base, root, outer)
+				did := strings.TrimSpace(resp.Header.Get("X-Device-Id"))
+				if did == "" {
+					did = strings.TrimSpace(resp.Header.Get("Device-Id"))
+				}
+				if did == "" {
+					did = c.resolveDeviceID(ctx, base, root, outer)
+				}
+				if did == "" {
+					var fields []string
+					for k := range root {
+						fields = append(fields, k)
+					}
+					lastErr = fmt.Errorf("wrapper 未返回 device_id 且 contentKey 非 16 字节明文 (len=%d, fields=%v)", len(ck), fields)
+					continue
+				}
 				rRes, err := c.rinha.DeriveKey(ctx, ck, did, skdURI)
 				if err != nil {
 					lastErr = fmt.Errorf("rinha 派生密钥失败: %w", err)
@@ -515,4 +608,140 @@ func (c *Client) fetchKeyFromAddrs(ctx context.Context, addrs []string, adamID, 
 		}
 	}
 	return nil, lastErr
+}
+
+func (c *Client) FetchWebPlayback(ctx context.Context, addrs []string, adamID string) ([]byte, error) {
+	adamStr := strings.TrimSpace(adamID)
+	if adamStr == "" {
+		return nil, errors.New("adamId 为空")
+	}
+	var lastErr error = errors.New("无可用 Wrapper 地址")
+	for _, addr := range addrs {
+		base := NormalizeBaseURL(addr)
+		if base == "" {
+			continue
+		}
+		u := fmt.Sprintf("%s%s?adamId=%s", base, wrapperWebPlaybackPath, url.QueryEscape(adamStr))
+		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		req, err := prepareWrapperRequest(reqCtx, u)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("wrapper /webplayback HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			continue
+		}
+		var outer map[string]any
+		if err := json.Unmarshal(body, &outer); err != nil {
+			lastErr = err
+			continue
+		}
+		if code, ok := checkResponseCode(outer); !ok {
+			msg := pickMapStr(outer, "msg", "error", "message")
+			if msg == "" {
+				msg = strings.TrimSpace(string(body))
+			}
+			lastErr = fmt.Errorf("wrapper /webplayback 返回错误 code=%d: %s", code, msg)
+			continue
+		}
+		if rawData, exists := outer["data"]; exists && rawData != nil {
+			if s, ok := rawData.(string); ok {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					return []byte(s), nil
+				}
+			}
+			if b, mErr := json.Marshal(rawData); mErr == nil {
+				return b, nil
+			}
+		}
+		return body, nil
+	}
+	return nil, lastErr
+}
+
+func (c *Client) FetchLicense(ctx context.Context, addrs []string, adamID, challengeB64, uri, drmType string) (string, error) {
+	payload := map[string]any{
+		"adamId":    strings.TrimSpace(adamID),
+		"challenge": challengeB64,
+		"uri":       uri,
+	}
+	if drmType != "" {
+		payload["drm-type"] = drmType
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	var lastErr error = errors.New("无可用 Wrapper 地址")
+	for _, addr := range addrs {
+		base := NormalizeBaseURL(addr)
+		if base == "" {
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		req, err := prepareWrapperPostRequest(reqCtx, base+wrapperLicensePath, bodyBytes)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("wrapper /license HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			continue
+		}
+		var outer map[string]any
+		if err := json.Unmarshal(body, &outer); err != nil {
+			lastErr = fmt.Errorf("wrapper /license 返回非 JSON: %s", strings.TrimSpace(string(body)))
+			continue
+		}
+		if code, ok := checkResponseCode(outer); !ok {
+			msg := pickMapStr(outer, "msg", "error", "message")
+			if msg == "" {
+				msg = strings.TrimSpace(string(body))
+			}
+			lastErr = fmt.Errorf("wrapper /license 返回错误 code=%d: %s", code, msg)
+			continue
+		}
+		if s, ok := outer["data"].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s), nil
+		}
+		root := unwrapDataMap(outer)
+		if lic := pickMapStr(root, "license", "ckc", "data"); lic != "" {
+			return lic, nil
+		}
+		if lic := pickMapStr(outer, "license"); lic != "" {
+			return lic, nil
+		}
+		lastErr = fmt.Errorf("wrapper /license 响应缺少 license: %s", strings.TrimSpace(string(body)))
+	}
+	return "", lastErr
 }

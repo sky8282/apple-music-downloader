@@ -41,9 +41,18 @@ Original script by Sorrow. Modified by me to include some fixes and improvements
 ```text
 go mod tidy
 ```
-### 解密端使用
+### 解密端使用 native-lite +本地 rinha 解密模块，兼容 Temari 模式
+* native-lite 原版
 ```text
 https://github.com/AMDL-Web/native-lite
+```
+*  native-lite 兼容 Debian 12
+```text
+https://github.com/sky8282/native-lite
+```
+*   rinha 解密模块
+```text
+https://github.com/SyngUp/Rinha
 ```
 ### UI相关：
 * 自行安装 node， 安装成功后，检查 node -v 和 npm -v
