@@ -54,6 +54,10 @@ https://github.com/sky8282/native-lite
 ```text
 https://github.com/SyngUp/Rinha
 ```
+### --r 拉取 N 佬公益 wm.wol.moe 区域列表，首次拉取后，不必再使用 --r 参数
+```text
+go run main.go --r <rul>
+```
 ### UI相关：
 * 自行安装 node， 安装成功后，检查 node -v 和 npm -v
 * 安装 ui 程序需要的依赖
