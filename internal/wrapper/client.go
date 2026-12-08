@@ -25,6 +25,7 @@ const (
 	wrapperTokenPath       = "/token"
 	wrapperWebPlaybackPath = "/webplayback"
 	wrapperLicensePath     = "/license"
+	wrapperLyricsPath      = "/lyrics"
 )
 
 var (
@@ -742,6 +743,88 @@ func (c *Client) FetchLicense(ctx context.Context, addrs []string, adamID, chall
 			return lic, nil
 		}
 		lastErr = fmt.Errorf("wrapper /license 响应缺少 license: %s", strings.TrimSpace(string(body)))
+	}
+	return "", lastErr
+}
+
+func (c *Client) FetchLyrics(ctx context.Context, addrs []string, adamID string) (string, error) {
+	adamStr := strings.TrimSpace(adamID)
+	if adamStr == "" {
+		return "", errors.New("adamId 为空")
+	}
+	var lastErr error = errors.New("无可用 Wrapper 地址")
+	for _, addr := range addrs {
+		base := NormalizeBaseURL(addr)
+		if base == "" {
+			continue
+		}
+		u := fmt.Sprintf("%s%s?adamId=%s", base, wrapperLyricsPath, url.QueryEscape(adamStr))
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		req, err := prepareWrapperRequest(reqCtx, u)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("wrapper /lyrics HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			continue
+		}
+		trimmed := strings.TrimSpace(string(body))
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "<") {
+			return trimmed, nil
+		}
+		var outer map[string]any
+		if err := json.Unmarshal(body, &outer); err != nil {
+			return trimmed, nil
+		}
+		if code, ok := checkResponseCode(outer); !ok {
+			msg := pickMapStr(outer, "msg", "error", "message")
+			if msg == "" {
+				msg = trimmed
+			}
+			lastErr = fmt.Errorf("wrapper /lyrics 返回错误 code=%d: %s", code, msg)
+			continue
+		}
+		if s, ok := outer["data"].(string); ok && strings.TrimSpace(s) != "" {
+			return s, nil
+		}
+		if arr, ok := outer["data"].([]any); ok && len(arr) > 0 {
+			if first, ok := arr[0].(map[string]any); ok {
+				if attrs, ok := first["attributes"].(map[string]any); ok {
+					if s := pickMapStr(attrs, "ttml", "lrc", "lyrics"); s != "" {
+						return s, nil
+					}
+					if loc, ok := attrs["ttmlLocalizations"].(string); ok && strings.TrimSpace(loc) != "" {
+						return loc, nil
+					}
+				}
+			}
+		}
+		root := unwrapDataMap(outer)
+		if s := pickMapStr(root, "ttml", "syllableLyrics", "syllable_lyrics", "lyrics", "lrc", "data"); s != "" {
+			return s, nil
+		}
+		if s := pickMapStr(outer, "ttml", "lyrics", "lrc"); s != "" {
+			return s, nil
+		}
+		lastErr = fmt.Errorf("wrapper /lyrics 未包含歌词内容: %s", trimmed)
 	}
 	return "", lastErr
 }

@@ -207,6 +207,90 @@ func convertTimeWithOffset(timeStr string, offsetSec float64) string {
 	return formatLineTime(v)
 }
 
+func formatTTMLAttrTime(secs float64) string {
+	if secs < 0 {
+		secs = 0
+	}
+	totalMS := uint64(math.Round(secs * 1000.0))
+	h := totalMS / 3600000
+	rem := totalMS % 3600000
+	m := rem / 60000
+	rem %= 60000
+	s := rem / 1000
+	ms := rem % 1000
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d.%03d", h, m, s, ms)
+	}
+	return fmt.Sprintf("%02d:%02d.%03d", m, s, ms)
+}
+
+func buildTimedTranslationTTMLNode(transXML string, origTokens []timedToken, lineBeginSec, lineEndSec float64, hasLineEnd bool) string {
+	aligned := alignTranslationXMLToTTML(transXML, origTokens)
+	if strings.TrimSpace(aligned) == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(`<p ttm:role="x-translation" begin="`)
+	b.WriteString(formatTTMLAttrTime(lineBeginSec))
+	if hasLineEnd && lineEndSec >= lineBeginSec {
+		b.WriteString(`" end="`)
+		b.WriteString(formatTTMLAttrTime(lineEndSec))
+	}
+	b.WriteString(`">`)
+
+	cursor := 0
+	matches := wordTSRe.FindAllStringIndex(aligned, -1)
+	if len(matches) == 0 {
+		b.WriteString(html.EscapeString(aligned))
+		b.WriteString(`</p>`)
+		return b.String()
+	}
+
+	var pendingText strings.Builder
+	var curStart float64
+	hasCurStart := false
+
+	for _, loc := range matches {
+		if loc[0] > cursor {
+			pendingText.WriteString(aligned[cursor:loc[0]])
+		}
+		tsStr := aligned[loc[0]+1 : loc[1]-1]
+		tsSec, ok := parseTimeSeconds(tsStr)
+		if ok {
+			if !hasCurStart {
+				curStart = tsSec
+				hasCurStart = true
+			} else {
+				txt := pendingText.String()
+				pendingText.Reset()
+				if txt != "" {
+					if tsSec > curStart {
+						b.WriteString(fmt.Sprintf(`<span begin="%s" end="%s">%s</span>`, formatTTMLAttrTime(curStart), formatTTMLAttrTime(tsSec), html.EscapeString(txt)))
+					} else {
+						b.WriteString(html.EscapeString(txt))
+					}
+				}
+				curStart = tsSec
+			}
+		}
+		cursor = loc[1]
+	}
+
+	if cursor < len(aligned) {
+		pendingText.WriteString(aligned[cursor:])
+	}
+	if remTxt := pendingText.String(); remTxt != "" {
+		if hasCurStart && lineEndSec > curStart {
+			b.WriteString(fmt.Sprintf(`<span begin="%s" end="%s">%s</span>`, formatTTMLAttrTime(curStart), formatTTMLAttrTime(lineEndSec), html.EscapeString(remTxt)))
+		} else {
+			b.WriteString(html.EscapeString(remTxt))
+		}
+	}
+
+	b.WriteString(`</p>`)
+	return b.String()
+}
+
 func isCJK(c rune) bool {
 	return (c >= 0x4E00 && c <= 0x9FFF) ||
 		(c >= 0x3400 && c <= 0x4DBF) ||
@@ -1543,13 +1627,26 @@ func ParseTTMLToEnhancedLRC(ttml, targetLang string, noTrans bool, offsetSec flo
 	mainTTML := transOldScopeRe.ReplaceAllString(mainStep1, "")
 
 	var lines []string
+	var ttmlTransNodes []string
 	for _, cap := range pPatternRe.FindAllStringSubmatch(mainTTML, -1) {
 		attrs := cap[1]
 		content := cap[2]
 
+		var lineBeginSec, lineEndSec float64
+		var hasLineBegin, hasLineEnd bool
 		timestamp := ""
 		if bm := beginAttrRe.FindStringSubmatch(attrs); len(bm) >= 2 {
 			timestamp = convertTimeWithOffset(bm[1], offsetSec)
+			if v, ok := parseTimeSeconds(bm[1]); ok {
+				lineBeginSec = math.Max(0, v+offsetSec)
+				hasLineBegin = true
+			}
+		}
+		if em := endAttrRe.FindStringSubmatch(attrs); len(em) >= 2 {
+			if v, ok := parseTimeSeconds(em[1]); ok {
+				lineEndSec = math.Max(0, v+offsetSec)
+				hasLineEnd = true
+			}
 		}
 
 		cleanedContent, inlineTransList, _ := splitRoleSpans(content, "x-translation")
@@ -1601,6 +1698,16 @@ func ParseTTMLToEnhancedLRC(ttml, targetLang string, noTrans bool, offsetSec flo
 			} else {
 				transText = alignTranslationXMLToTTML(transRawXML, origTokens)
 			}
+			if hasLineBegin {
+				effEnd := lineEndSec
+				if !hasLineEnd && len(origTokens) > 0 {
+					effEnd = origTokens[len(origTokens)-1].end
+					hasLineEnd = true
+				}
+				if node := buildTimedTranslationTTMLNode(transRawXML, origTokens, lineBeginSec, effEnd, hasLineEnd); node != "" {
+					ttmlTransNodes = append(ttmlTransNodes, node)
+				}
+			}
 		}
 
 		if !noTrans && isReplacement && transText != "" {
@@ -1614,7 +1721,15 @@ func ParseTTMLToEnhancedLRC(ttml, targetLang string, noTrans bool, offsetSec flo
 			}
 		}
 	}
-	return strings.Join(lines, "\n")
+
+	resultText := strings.Join(lines, "\n")
+	if !noTrans && len(ttmlTransNodes) > 0 {
+		if resultText != "" {
+			resultText += "\n"
+		}
+		resultText += "<div ttm:role=\"x-translation\">\n" + strings.Join(ttmlTransNodes, "\n") + "\n</div>"
+	}
+	return resultText
 }
 
 func StripWordTimestamps(enhanced string) string {

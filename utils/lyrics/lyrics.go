@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"strconv"
 	"sync"
 	"time"
+	"math"
+	"html"
 )
 
 type FetchOptions struct {
@@ -23,9 +26,10 @@ type FetchOptions struct {
 	Title             string
 	Artist            string
 	Album             string
-	HasAppleLyrics    bool
-	IsAtmos           bool // Atmos 音轨自动应用 <audio role="spatial" lyricOffset="..."> 偏移
-	HTTPClient        *http.Client
+	HasAppleLyrics       bool
+	IsAtmos              bool
+	HTTPClient           *http.Client
+	WrapperLyricsFetcher func(ctx context.Context, songID string) (string, error)
 }
 
 // Result 同时返回标准行级 LRC 与增强逐字 TTML（带 <mm:ss.cc> 时间轴），方便分别保存与内嵌。
@@ -77,21 +81,138 @@ func putCachedLyrics(key string, res Result) {
 	cacheMu.Unlock()
 }
 
+func splitTTMLTranslationBlock(raw string) (plainAndTimed string, transTTML string) {
+	startIdx := strings.Index(raw, `<div ttm:role="x-translation">`)
+	if startIdx == -1 {
+		return raw, ""
+	}
+	endTag := `</div>`
+	endIdx := strings.Index(raw[startIdx:], endTag)
+	if endIdx == -1 {
+		return raw, ""
+	}
+	absEnd := startIdx + endIdx + len(endTag)
+	transTTML = strings.TrimSpace(raw[startIdx:absEnd])
+	before := strings.TrimSpace(raw[:startIdx])
+	after := strings.TrimSpace(raw[absEnd:])
+	if before != "" && after != "" {
+		plainAndTimed = before + "\n" + after
+	} else if before != "" {
+		plainAndTimed = before
+	} else {
+		plainAndTimed = after
+	}
+	return plainAndTimed, transTTML
+}
+
+type parsedLRCEntry struct {
+	beginSec float64
+	hasTime  bool
+	rawLine  string
+	plainTxt string
+}
+
+func parseLRCEntries(text string) []parsedLRCEntry {
+	var out []parsedLRCEntry
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || lrcMetaTagRe.MatchString(line) {
+			continue
+		}
+		var beginSec float64
+		var hasTime bool
+		if caps := lrcLineRe.FindStringSubmatch(line); len(caps) >= 3 {
+			m, _ := strconv.ParseFloat(caps[1], 10)
+			s, _ := strconv.ParseFloat(caps[2], 10)
+			cs := 0.0
+			if len(caps) >= 4 && caps[3] != "" {
+				msRaw := caps[3]
+				for len(msRaw) < 3 {
+					msRaw += "0"
+				}
+				ms, _ := strconv.ParseFloat(msRaw[:3], 10)
+				cs = ms / 1000.0
+			}
+			beginSec = m*60.0 + s + cs
+			hasTime = true
+		}
+		noLineTS := neteaseTSRe.ReplaceAllString(line, "")
+		noWordTS := wordTSRe.ReplaceAllString(noLineTS, "")
+		plain := strings.TrimSpace(multiSpaceRe.ReplaceAllString(noWordTS, " "))
+		if plain == "" {
+			continue
+		}
+		out = append(out, parsedLRCEntry{
+			beginSec: beginSec,
+			hasTime:  hasTime,
+			rawLine:  line,
+			plainTxt: plain,
+		})
+	}
+	return out
+}
+
+func buildTranslationTTMLFromEntries(entries []parsedLRCEntry, noTrans bool) string {
+	if noTrans || len(entries) < 2 {
+		return ""
+	}
+	var nodes []string
+	for i := 0; i < len(entries); i++ {
+		cur := entries[i]
+		if !cur.hasTime {
+			continue
+		}
+		isSameTimeTrans := false
+		if i > 0 && entries[i-1].hasTime && math.Abs(entries[i-1].beginSec-cur.beginSec) < 0.05 {
+			isSameTimeTrans = true
+		}
+		if !isSameTimeTrans {
+			continue
+		}
+		endSec := cur.beginSec + 3.0
+		for j := i + 1; j < len(entries); j++ {
+			if entries[j].hasTime && entries[j].beginSec > cur.beginSec+0.05 {
+				endSec = entries[j].beginSec
+				break
+			}
+		}
+		nodes = append(nodes, fmt.Sprintf(
+			`<p ttm:role="x-translation" begin="%s" end="%s">%s</p>`,
+			formatTTMLAttrTime(cur.beginSec),
+			formatTTMLAttrTime(endSec),
+			html.EscapeString(cur.plainTxt),
+		))
+	}
+	if len(nodes) == 0 {
+		return ""
+	}
+	return `<div ttm:role="x-translation">` + "\n" + strings.Join(nodes, "\n") + "\n</div>"
+}
+
 func buildLyricsResult(filtered string, spatialOffset float64) Result {
 	if filtered == "" {
 		return Result{}
 	}
-	isWord := strings.Contains(filtered, "<p begin=") || strings.Contains(filtered, "ttm:role=") || wordTSRe.MatchString(filtered)
+	cleanLines, transTTML := splitTTMLTranslationBlock(filtered)
+	isWord := strings.Contains(cleanLines, "<p begin=") || strings.Contains(cleanLines, "ttm:role=") || wordTSRe.MatchString(cleanLines) || transTTML != ""
 	if isWord {
+		ttmlOut := cleanLines
+		if transTTML != "" {
+			if ttmlOut != "" {
+				ttmlOut += "\n" + transTTML
+			} else {
+				ttmlOut = transTTML
+			}
+		}
 		return Result{
-			LRC:           StripWordTimestamps(filtered),
-			TTML:          filtered,
+			LRC:           StripWordTimestamps(cleanLines),
+			TTML:          ttmlOut,
 			HasWordTiming: true,
 			SpatialOffset: spatialOffset,
 		}
 	}
 	return Result{
-		LRC:           filtered,
+		LRC:           cleanLines,
 		TTML:          "",
 		HasWordTiming: false,
 		SpatialOffset: spatialOffset,
@@ -220,7 +341,8 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 		targetLang = "cn"
 	}
 	apiTrimmed := strings.TrimSpace(opts.LyricAPI)
-	cacheKey := fmt.Sprintf("%s_%v_%s_%s_%v", opts.SongID, opts.NoTrans, targetLang, apiTrimmed, opts.IsAtmos)
+	hasWrapper := opts.WrapperLyricsFetcher != nil
+	cacheKey := fmt.Sprintf("%s_%v_%s_%s_%v_%v", opts.SongID, opts.NoTrans, targetLang, apiTrimmed, opts.IsAtmos, hasWrapper)
 	if cached, ok := getCachedLyrics(cacheKey); ok {
 		return cached
 	}
@@ -238,7 +360,51 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 		}
 	}
 
+	parseWrapperRaw := func(raw string) Result {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return Result{}
+		}
+		if strings.Contains(trimmed, "<tt") || strings.Contains(trimmed, "<p ") {
+			offsetSec := 0.0
+			if opts.IsAtmos {
+				offsetSec = ExtractSpatialLyricOffset(trimmed)
+			}
+			enhanced := ParseTTMLToEnhancedLRC(trimmed, targetLang, opts.NoTrans, offsetSec)
+			filtered := FilterValidLyrics(enhanced)
+			if filtered == "" {
+				return Result{}
+			}
+			return buildLyricsResult(filtered, offsetSec)
+		}
+		filtered := FilterValidLyrics(trimmed)
+		if filtered == "" {
+			return Result{}
+		}
+		res := buildLyricsResult(filtered, 0)
+		if !opts.NoTrans {
+			entries := parseLRCEntries(filtered)
+			if transBlock := buildTranslationTTMLFromEntries(entries, opts.NoTrans); transBlock != "" {
+				if res.TTML == "" {
+					res.TTML = filtered + "\n" + transBlock
+					res.HasWordTiming = true
+				} else if !strings.Contains(res.TTML, `ttm:role="x-translation"`) {
+					res.TTML = res.TTML + "\n" + transBlock
+				}
+			}
+		}
+		return res
+	}
+
 	if !opts.HasAppleLyrics || strings.TrimSpace(opts.SongID) == "" || strings.TrimSpace(opts.DeveloperToken) == "" {
+		if opts.WrapperLyricsFetcher != nil && strings.TrimSpace(opts.SongID) != "" {
+			if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID); err == nil {
+				if res := parseWrapperRaw(raw); res.LRC != "" {
+					putCachedLyrics(cacheKey, res)
+					return res
+				}
+			}
+		}
 		return Result{}
 	}
 
@@ -262,6 +428,24 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 		sfList = appendUniqueSF(sfList, "tw")
 	}
 	sfList = appendUniqueSF(sfList, "us")
+
+	hasAnyMUT := false
+	if opts.MediaUserTokenFor != nil {
+		for _, curSF := range sfList {
+			if len(strings.TrimSpace(opts.MediaUserTokenFor(curSF))) > 50 {
+				hasAnyMUT = true
+				break
+			}
+		}
+	}
+	if !hasAnyMUT && opts.WrapperLyricsFetcher != nil {
+		if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID); err == nil {
+			if res := parseWrapperRaw(raw); res.LRC != "" {
+				putCachedLyrics(cacheKey, res)
+				return res
+			}
+		}
+	}
 
 	langParam := lyricLangParamFor(targetLang)
 	encodedLang := url.QueryEscape(langParam)
@@ -387,6 +571,14 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 	if fallback.LRC != "" {
 		putCachedLyrics(cacheKey, fallback)
 		return fallback
+	}
+	if opts.WrapperLyricsFetcher != nil {
+		if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID); err == nil {
+			if res := parseWrapperRaw(raw); res.LRC != "" {
+				putCachedLyrics(cacheKey, res)
+				return res
+			}
+		}
 	}
 	return Result{}
 }

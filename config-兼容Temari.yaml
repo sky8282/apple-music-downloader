@@ -6,37 +6,37 @@ accounts:
     storefront: "cn"
     media-user-token: ""
     authorization-token: ""
-    listen-port: "你的 API Key@wm.wol.moe:443"
+    listen-port: "https://你的 API Key@wm.wol.moe"
 
   - name: "HK"
     storefront: "hk"
     media-user-token: ""
     authorization-token: ""
-    listen-port: "你的 API Key@wm.wol.moe:443"
+    listen-port: "https://你的 API Key@wm.wol.moe"
 
   - name: "TW"
     storefront: "tw"
     media-user-token: ""
     authorization-token: ""
-    listen-port: "你的 API Key@wm.wol.moe:443"
+    listen-port: "https://你的 API Key@wm.wol.moe"
 
   - name: "JP"
     storefront: "jp"
     media-user-token: ""
     authorization-token: ""
-    listen-port: "你的 API Key@wm.wol.moe:443"
+    listen-port: "https://你的 API Key@wm.wol.moe"
 
   - name: "US"
     storefront: "us"
     media-user-token: ""
     authorization-token: ""
-    listen-port: "你的 API Key@wm.wol.moe:443"
+    listen-port: "https://你的 API Key@wm.wol.moe"
 
   - name: "GB"
     storefront: "gb"
     media-user-token: ""
     authorization-token: ""
-    listen-port: "你的 API Key@wm.wol.moe:443"
+    listen-port: "https://你的 API Key@wm.wol.moe"
 # ----------------------------------------------------------------
 # HTTP Wrapper 与常驻 Rinha 离线派生设置
 get-account-from-device: false   # 启动时从各账号 listen-port 的 HTTP /token 自动拉取 media-user-token
