@@ -1326,7 +1326,7 @@ func Rip(albumId string, storefront string, urlArg_i string, urlRaw string, json
 			green(displayQuality),
 			green(fmt.Sprintf("%d 个线程并行下载", numThreads)),
 			yellow(regionsStr),
-			green(fmt.Sprintf("%d 个端口并行解密", len(workingAccounts))),
+			green(fmt.Sprintf("%d 个端口随机解密", len(workingAccounts))),
 		)
 		fmt.Println(strings.Repeat("-", 50))
 	}

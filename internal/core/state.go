@@ -190,7 +190,7 @@ func LoadConfig(configPath string) error {
 	}
 
 	fmt.Printf("%s : %s\n", green("\n全区域账号解密"), red(Config.GlobalDecryption))
-	fmt.Printf("%s : %s\n", green("ALAC 本地纯 Go 转 FLAC"), red(Config.AlacToFlac))
+	fmt.Printf("%s : %s\n", green("ALAC 转 FLAC"), red(Config.AlacToFlac))
 
 	WrapperClient = wrapper.NewClient(Config.DeviceID, Config.RinhaPython, Config.RinhaWorkerScript)
 	go WrapperClient.Warmup(context.Background())

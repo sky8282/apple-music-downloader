@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -18,6 +20,174 @@ import (
 
 	"github.com/spf13/pflag"
 )
+
+type wrapperStatusResponse struct {
+	Code int `json:"code"`
+	Data struct {
+		Regions []string `json:"regions"`
+	} `json:"data"`
+}
+
+func promptAPIKey() string {
+	fmt.Print("\n请输入 API Key: ")
+	reader := bufio.NewReader(os.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(line)
+}
+
+func resolveConfigPath(configPath string) string {
+	if strings.TrimSpace(configPath) == "" {
+		return "config.yaml"
+	}
+	return strings.TrimSpace(configPath)
+}
+
+func extractListenPortFromConfig(configPath string) string {
+	rawBytes, err := os.ReadFile(resolveConfigPath(configPath))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(rawBytes), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "listen-port:") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "listen-port:"))
+			val = strings.Trim(val, `"'`)
+			if val != "" {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func buildStatusURLAndToken(rawListenPort, apiKey string) (string, string, string, error) {
+	src := strings.TrimSpace(rawListenPort)
+	if src == "" {
+		src = "https://wm.wol.moe"
+	}
+	if !strings.Contains(src, "://") {
+		src = "https://" + src
+	}
+	u, err := url.Parse(src)
+	if err != nil {
+		return "", "", "", err
+	}
+	token := strings.TrimSpace(apiKey)
+	if token == "" && u.User != nil {
+		token = u.User.Username()
+	}
+	u.User = nil
+	host := u.Host
+	scheme := u.Scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+
+	updatedListenPort := rawListenPort
+	if strings.TrimSpace(apiKey) != "" && host != "" {
+		updatedListenPort = fmt.Sprintf("%s://%s@%s", scheme, token, host)
+	}
+
+	u.Path = "/status"
+	u.RawQuery = ""
+	return u.String(), token, updatedListenPort, nil
+}
+
+func fetchRegionsWithKey(rawListenPort, apiKey string) ([]string, string, error) {
+	statusURL, token, effectiveLP, err := buildStatusURLAndToken(rawListenPort, apiKey)
+	if err != nil {
+		return nil, "", err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, statusURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var payload wrapperStatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, "", err
+	}
+	if payload.Code != 0 {
+		return nil, "", errors.New("status 返回非 0 状态码")
+	}
+	return payload.Data.Regions, effectiveLP, nil
+}
+
+func appendMissingRegionsToConfig(configPath string, regions []string, listenPort string) error {
+	cfgPath := resolveConfigPath(configPath)
+	if len(regions) == 0 || strings.TrimSpace(listenPort) == "" {
+		return nil
+	}
+	rawBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return err
+	}
+	content := string(rawBytes)
+
+	existing := make(map[string]struct{})
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "storefront:") {
+			sf := strings.TrimSpace(strings.TrimPrefix(trimmed, "storefront:"))
+			sf = strings.Trim(sf, `"'`)
+			if sf != "" {
+				existing[strings.ToLower(sf)] = struct{}{}
+			}
+		}
+	}
+
+	var block strings.Builder
+	for _, r := range regions {
+		sf := strings.ToLower(strings.TrimSpace(r))
+		if sf == "" {
+			continue
+		}
+		if _, ok := existing[sf]; ok {
+			continue
+		}
+		existing[sf] = struct{}{}
+		block.WriteString(fmt.Sprintf("  - name: %q\n", strings.ToUpper(sf)))
+		block.WriteString(fmt.Sprintf("    storefront: %q\n", sf))
+		block.WriteString("    media-user-token: \"\"\n")
+		block.WriteString("    authorization-token: \"\"\n")
+		block.WriteString(fmt.Sprintf("    listen-port: %q\n", listenPort))
+	}
+
+	if block.Len() == 0 {
+		return nil
+	}
+
+	if strings.HasPrefix(content, "accounts:\n") {
+		updated := "accounts:\n" + block.String() + content[len("accounts:\n"):]
+		return os.WriteFile(cfgPath, []byte(updated), 0644)
+	}
+	if idx := strings.Index(content, "\naccounts:\n"); idx != -1 {
+		insertPos := idx + len("\naccounts:\n")
+		updated := content[:insertPos] + block.String() + content[insertPos:]
+		return os.WriteFile(cfgPath, []byte(updated), 0644)
+	}
+
+	topBlock := "accounts:\n" + block.String() + "\n"
+	return os.WriteFile(cfgPath, []byte(topBlock+content), 0644)
+}
 
 var jsonOutput bool
 
@@ -336,8 +506,10 @@ func runDownloads(initialUrls []string, isBatch bool) {
 }
 
 func main() {
+	var syncRegions bool
 	core.InitFlags()
 	pflag.BoolVar(&jsonOutput, "json-output", false, "启用JSON输出 (供给桌面App使用)")
+	pflag.BoolVarP(&syncRegions, "r", "r", false, "输入 API Key 并从兼容接口 /status 拉取可用区域补全到配置文件")
 
 	pflag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "用法: %s [选项] [url1 url2 ...]\n", os.Args[0])
@@ -347,6 +519,20 @@ func main() {
 	}
 
 	pflag.Parse()
+
+	if syncRegions && !jsonOutput {
+		cfgPath := resolveConfigPath(core.ConfigPath)
+		apiKey := promptAPIKey()
+		lp := extractListenPortFromConfig(cfgPath)
+		regions, effectiveLP, err := fetchRegionsWithKey(lp, apiKey)
+		if err != nil {
+			fmt.Printf("拉取区域失败 (%s): %v\n", cfgPath, err)
+		} else if writeErr := appendMissingRegionsToConfig(cfgPath, regions, effectiveLP); writeErr != nil {
+			fmt.Printf("写入 %s 失败: %v\n", cfgPath, writeErr)
+		} else {
+			fmt.Printf("已同步区域列表到 %s (共 %d 个区域)\n", cfgPath, len(regions))
+		}
+	}
 
 	err := core.LoadConfig(core.ConfigPath)
 	if err != nil {
