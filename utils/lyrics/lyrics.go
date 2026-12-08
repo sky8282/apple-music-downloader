@@ -29,7 +29,7 @@ type FetchOptions struct {
 	HasAppleLyrics       bool
 	IsAtmos              bool
 	HTTPClient           *http.Client
-	WrapperLyricsFetcher func(ctx context.Context, songID string) (string, error)
+	WrapperLyricsFetcher func(ctx context.Context, songID, lang string, syllable bool) (string, error)
 }
 
 // Result 同时返回标准行级 LRC 与增强逐字 TTML（带 <mm:ss.cc> 时间轴），方便分别保存与内嵌。
@@ -360,6 +360,9 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 		}
 	}
 
+	wrapperLang := strings.Split(lyricLangParamFor(targetLang), ",")[0]
+	wantSyllable := !opts.NoTrans
+
 	parseWrapperRaw := func(raw string) Result {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
@@ -398,7 +401,7 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 
 	if !opts.HasAppleLyrics || strings.TrimSpace(opts.SongID) == "" || strings.TrimSpace(opts.DeveloperToken) == "" {
 		if opts.WrapperLyricsFetcher != nil && strings.TrimSpace(opts.SongID) != "" {
-			if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID); err == nil {
+			if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID, wrapperLang, wantSyllable); err == nil {
 				if res := parseWrapperRaw(raw); res.LRC != "" {
 					putCachedLyrics(cacheKey, res)
 					return res
@@ -439,7 +442,7 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 		}
 	}
 	if !hasAnyMUT && opts.WrapperLyricsFetcher != nil {
-		if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID); err == nil {
+		if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID, wrapperLang, wantSyllable); err == nil {
 			if res := parseWrapperRaw(raw); res.LRC != "" {
 				putCachedLyrics(cacheKey, res)
 				return res
@@ -573,7 +576,7 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 		return fallback
 	}
 	if opts.WrapperLyricsFetcher != nil {
-		if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID); err == nil {
+		if raw, err := opts.WrapperLyricsFetcher(ctx, opts.SongID, wrapperLang, wantSyllable); err == nil {
 			if res := parseWrapperRaw(raw); res.LRC != "" {
 				putCachedLyrics(cacheKey, res)
 				return res
