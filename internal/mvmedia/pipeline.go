@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	appleWebPlaybackURL = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
-	appleMVLicenseURL   = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
+	appleMusicWebPlaybackURL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
+	appleWebPlaybackURL      = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
+	appleMVLicenseURL        = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
+	appleRadioLicenseURL     = "https://linear.tv.apple.com/v1/radio/streaming-key-delivery"
 )
 
 type MVDownloadOptions struct {
@@ -43,63 +45,101 @@ type MVDownloadOptions struct {
 	Progress       chan<- media.ProgressUpdate
 }
 
-func FetchMVWebPlaybackMaster(ctx context.Context, client *http.Client, adamID, devToken, mut, lang string) (string, error) {
+func FetchMVWebPlaybackMaster(ctx context.Context, client *http.Client, adamID, storefront, devToken, mut, lang string) (string, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	bodyBytes, _ := json.Marshal(map[string]any{
-		"salableAdamId": adamID,
-		"language":      lang,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, appleWebPlaybackURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", err
+	endpoints := []string{appleMusicWebPlaybackURL, appleWebPlaybackURL}
+	cc := strings.ToUpper(strings.TrimSpace(storefront))
+	var payloads []map[string]any
+	if cc != "" {
+		payloads = append(payloads,
+			map[string]any{"salableAdamId": adamID, "countryCode": cc},
+			map[string]any{"adamId": adamID, "countryCode": cc},
+			map[string]any{"stationId": adamID, "countryCode": cc},
+			map[string]any{"radioId": adamID, "countryCode": cc},
+		)
 	}
-	req.Header.Set("Authorization", "Bearer "+devToken)
-	req.Header.Set("Media-User-Token", mut)
-	req.Header.Set("x-apple-music-user-token", mut)
-	req.Header.Set("Origin", "https://music.apple.com")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("webPlayback HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	payloads = append(payloads,
+		map[string]any{"salableAdamId": adamID},
+		map[string]any{"adamId": adamID},
+	)
+	if lang != "" {
+		payloads = append(payloads, map[string]any{"salableAdamId": adamID, "language": lang})
 	}
 
-	var parsed struct {
-		SongList []struct {
-			Assets []struct {
-				Flavor string `json:"flavor"`
-				URL    string `json:"URL"`
-			} `json:"assets"`
-		} `json:"songList"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return "", err
-	}
-	if len(parsed.SongList) == 0 || len(parsed.SongList[0].Assets) == 0 {
-		return "", errors.New("webPlayback 未返回可用 MV 资源（请检查 media-user-token）")
-	}
+	var lastErr error
+	for _, ep := range endpoints {
+		for _, pl := range payloads {
+			bodyBytes, _ := json.Marshal(pl)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(bodyBytes))
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			req.Header.Set("Authorization", "Bearer "+devToken)
+			req.Header.Set("Media-User-Token", mut)
+			req.Header.Set("x-apple-music-user-token", mut)
+			req.Header.Set("Origin", "https://music.apple.com")
+			req.Header.Set("Referer", "https://music.apple.com/")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15")
 
-	assets := parsed.SongList[0].Assets
-	for _, a := range assets {
-		if strings.Contains(strings.ToLower(a.URL), ".m3u8") {
-			return a.URL, nil
+			resp, err := client.Do(req)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			raw, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr != nil {
+				lastErr = readErr
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				lastErr = fmt.Errorf("webPlayback HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+				continue
+			}
+
+			var parsed struct {
+				SongList []struct {
+					HLSPlaylistURL string `json:"hls-playlist-url"`
+					Assets         []struct {
+						Flavor string `json:"flavor"`
+						URL    string `json:"URL"`
+					} `json:"assets"`
+				} `json:"songList"`
+				CustomerMessage string `json:"customerMessage"`
+				FailureType     string `json:"failureType"`
+			}
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				lastErr = err
+				continue
+			}
+			if len(parsed.SongList) > 0 {
+				if u := strings.TrimSpace(parsed.SongList[0].HLSPlaylistURL); u != "" {
+					return u, nil
+				}
+				for _, a := range parsed.SongList[0].Assets {
+					if strings.Contains(strings.ToLower(a.URL), ".m3u8") {
+						return a.URL, nil
+					}
+				}
+				if len(parsed.SongList[0].Assets) > 0 && parsed.SongList[0].Assets[0].URL != "" {
+					return parsed.SongList[0].Assets[0].URL, nil
+				}
+			}
+			if parsed.CustomerMessage != "" {
+				lastErr = errors.New(parsed.CustomerMessage)
+			} else if parsed.FailureType != "" {
+				lastErr = errors.New(parsed.FailureType)
+			}
 		}
 	}
-	if assets[0].URL != "" {
-		return assets[0].URL, nil
+	if lastErr != nil {
+		return "", fmt.Errorf("webPlayback 未返回可用资源: %w", lastErr)
 	}
-	return "", errors.New("webPlayback 资源缺少 URL")
+	return "", errors.New("webPlayback 未返回可用资源（请检查 media-user-token）")
 }
 
 func requestAppleWebLicense(ctx context.Context, client *http.Client, targetURL string, payload map[string]any, devToken, mut string) (map[string]any, error) {
@@ -115,6 +155,8 @@ func requestAppleWebLicense(ctx context.Context, client *http.Client, targetURL 
 	req.Header.Set("Media-User-Token", mut)
 	req.Header.Set("x-apple-music-user-token", mut)
 	req.Header.Set("Origin", "https://music.apple.com")
+	req.Header.Set("Referer", "https://music.apple.com/")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15")
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
@@ -203,6 +245,7 @@ func acquirePlayReadyKey(ctx context.Context, client *http.Client, prCDM *PlayRe
 func acquireWidevineKey(ctx context.Context, client *http.Client, wvCDM *WidevineCDM, adamID, wvURI, kidHex, keyServerURL, devToken, mut string) ([16]byte, error) {
 	var zero [16]byte
 	var cencHeader []byte
+	var kidBytes []byte
 	var err error
 
 	if strings.Contains(wvURI, "base64,") {
@@ -219,7 +262,8 @@ func acquireWidevineKey(ctx context.Context, client *http.Client, wvCDM *Widevin
 		if kidHex == "" {
 			return zero, errors.New("缺少 Widevine PSSH 或 KID")
 		}
-		kidBytes, decErr := hex.DecodeString(kidHex)
+		var decErr error
+		kidBytes, decErr = hex.DecodeString(kidHex)
 		if decErr != nil || len(kidBytes) != 16 {
 			return zero, errors.New("无效的 Widevine KID")
 		}
@@ -227,6 +271,11 @@ func acquireWidevineKey(ctx context.Context, client *http.Client, wvCDM *Widevin
 	}
 	if err != nil {
 		return zero, err
+	}
+
+	reqURI := wvURI
+	if !strings.HasPrefix(strings.ToLower(reqURI), "data:") && len(kidBytes) == 16 {
+		reqURI = "data:;base64," + Base64Encode(kidBytes)
 	}
 
 	session, err := wvCDM.Open()
@@ -241,36 +290,82 @@ func acquireWidevineKey(ctx context.Context, client *http.Client, wvCDM *Widevin
 	}
 	challengeB64 := Base64Encode(challengeBytes)
 
-	var licenseB64 string
+	type licAttempt struct {
+		url    string
+		format string
+		body   map[string]any
+	}
+	var attempts []licAttempt
+	isStationID := strings.HasPrefix(adamID, "ra.") || strings.HasPrefix(adamID, "station")
+
 	if keyServerURL != "" {
 		format := StationLicenseFormat(keyServerURL)
-		body := BuildStationLicenseBody(format, adamID, challengeB64, wvURI, "widevine", nil)
-		respMap, err := requestAppleWebLicense(ctx, client, keyServerURL, body, devToken, mut)
-		if err != nil {
-			return zero, err
-		}
-		licenseB64, err = ExtractStationLicense(format, respMap)
-		if err != nil {
-			return zero, err
-		}
-	} else {
-		reqBody := map[string]any{
+		attempts = append(attempts, licAttempt{
+			url:    keyServerURL,
+			format: format,
+			body:   BuildStationLicenseBody(format, adamID, challengeB64, reqURI, "widevine", nil),
+		})
+	}
+	if isStationID {
+		attempts = append(attempts, licAttempt{
+			url: appleRadioLicenseURL,
+			body: map[string]any{
+				"challenge":      challengeB64,
+				"key-system":     "com.widevine.alpha",
+				"uri":            reqURI,
+				"adamId":         adamID,
+				"isLibrary":      false,
+				"user-initiated": true,
+			},
+		})
+	}
+	attempts = append(attempts, licAttempt{
+		url: appleMVLicenseURL,
+		body: map[string]any{
 			"challenge":      challengeB64,
 			"key-system":     "com.widevine.alpha",
-			"uri":            wvURI,
+			"uri":            reqURI,
 			"adamId":         adamID,
 			"isLibrary":      false,
 			"user-initiated": true,
+		},
+	})
+	if strings.HasPrefix(adamID, "ra.") {
+		attempts = append(attempts, licAttempt{
+			url: appleMVLicenseURL,
+			body: map[string]any{
+				"challenge":      challengeB64,
+				"key-system":     "com.widevine.alpha",
+				"uri":            reqURI,
+				"adamId":         strings.TrimPrefix(adamID, "ra."),
+				"isLibrary":      false,
+				"user-initiated": true,
+			},
+		})
+	}
+
+	var licenseB64 string
+	var lastErr error
+	for _, at := range attempts {
+		respMap, reqErr := requestAppleWebLicense(ctx, client, at.url, at.body, devToken, mut)
+		if reqErr != nil {
+			lastErr = reqErr
+			continue
 		}
-		respMap, err := requestAppleWebLicense(ctx, client, appleMVLicenseURL, reqBody, devToken, mut)
-		if err != nil {
-			return zero, err
+		if at.format != "" {
+			if lic, exErr := ExtractStationLicense(at.format, respMap); exErr == nil && lic != "" {
+				licenseB64 = lic
+				break
+			}
 		}
-		lic, _ := respMap["license"].(string)
-		if lic == "" {
-			return zero, fmt.Errorf("Widevine 响应缺少 license: %v", respMap)
+		if lic, _ := respMap["license"].(string); lic != "" {
+			licenseB64 = lic
+			break
 		}
-		licenseB64 = lic
+		lastErr = fmt.Errorf("Widevine 响应缺少 license: %v", respMap)
+	}
+	if licenseB64 == "" {
+		return zero, lastErr
 	}
 
 	licenseBytes, err := Base64DecodeStrict(licenseB64)
@@ -362,10 +457,8 @@ func prepareTrack(
 	}
 
 	cleanAdamID := opts.AdamID
-	if strings.Contains(track.URL, "linear") {
+	if strings.Contains(track.URL, "linear") && !strings.HasPrefix(cleanAdamID, "ra.") {
 		cleanAdamID = "0"
-	} else if strings.HasPrefix(cleanAdamID, "ra.") {
-		cleanAdamID = strings.TrimPrefix(cleanAdamID, "ra.")
 	}
 
 	for _, sp := range specs {
@@ -471,7 +564,7 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 
 	masterURL := strings.TrimSpace(opts.MasterURL)
 	if masterURL == "" {
-		masterURL, err = FetchMVWebPlaybackMaster(ctx, client, opts.AdamID, opts.DeveloperToken, opts.MediaUserToken, opts.Language)
+		masterURL, err = FetchMVWebPlaybackMaster(ctx, client, opts.AdamID, opts.Storefront, opts.DeveloperToken, opts.MediaUserToken, opts.Language)
 		if err != nil {
 			return err
 		}
@@ -623,6 +716,7 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 		firstErr   error
 		firstErrMu sync.Mutex
 		netBytes   atomic.Int64
+		doneSegs   atomic.Int64
 		startTime  = time.Now()
 		lastReport atomic.Int64
 	)
@@ -671,6 +765,8 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 		}
 	}
 
+	reportProgress(0, "download", true)
+
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
@@ -702,6 +798,7 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 				if item.track.isRadio {
 					SanitizeRadioBuffer(raw)
 				}
+				reportProgress(int(doneSegs.Add(1)), "download", false)
 
 				winMu.Lock()
 				rawMap[idx] = raw

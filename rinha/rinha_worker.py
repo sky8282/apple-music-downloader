@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""
-常驻 Rinha 离线密钥派生 Worker（stdin/stdout 单行 JSON 协议）。
-与音乐服 apple_music_api.py 保持完全一致的调用链：
-  DeviceIdentity.load(device_id=did) -> derive_key1 -> rinha.extract.extract(raw_ck, key1=key1)
-"""
-
 from __future__ import annotations
 
 import base64

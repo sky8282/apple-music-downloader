@@ -47,6 +47,18 @@ func (r Result) BestForFormat(format string) string {
 var (
 	cacheMu    sync.RWMutex
 	lyricCache = make(map[string]Result)
+
+	defaultLyricsHTTPClient = &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 32,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 15 * time.Second,
+			ForceAttemptHTTP2:   true,
+		},
+	}
 )
 
 func getCachedLyrics(key string) (Result, bool) {
@@ -215,7 +227,7 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = defaultLyricsHTTPClient
 	}
 
 	if apiTrimmed != "" {
@@ -255,76 +267,119 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 	encodedLang := url.QueryEscape(langParam)
 	lrcTypes := []string{"syllable-lyrics", "lyrics"}
 
-	var fallback Result
-
-	for _, curSF := range sfList {
+	fetchOne := func(curSF, ltype string) (Result, bool, bool) {
 		muTok := ""
 		if opts.MediaUserTokenFor != nil {
 			muTok = strings.TrimSpace(opts.MediaUserTokenFor(curSF))
 		}
-		for _, ltype := range lrcTypes {
-			reqURL := fmt.Sprintf(
-				"https://amp-api.music.apple.com/v1/catalog/%s/songs/%s/%s?l=%s&extend=ttmlLocalizations",
-				curSF, opts.SongID, ltype, encodedLang,
-			)
-			reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
-			if err != nil {
-				cancel()
-				continue
-			}
-			req.Header.Set("Authorization", "Bearer "+opts.DeveloperToken)
-			req.Header.Set("Origin", "https://music.apple.com")
-			req.Header.Set("Referer", "https://music.apple.com/")
-			req.Header.Set("Accept-Language", langParam)
-			if muTok != "" {
-				req.Header.Set("Media-User-Token", muTok)
-			}
+		reqURL := fmt.Sprintf(
+			"https://amp-api.music.apple.com/v1/catalog/%s/songs/%s/%s?l=%s&extend=ttmlLocalizations",
+			curSF, opts.SongID, ltype, encodedLang,
+		)
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return Result{}, false, false
+		}
+		req.Header.Set("Authorization", "Bearer "+opts.DeveloperToken)
+		req.Header.Set("Origin", "https://music.apple.com")
+		req.Header.Set("Referer", "https://music.apple.com/")
+		req.Header.Set("Accept-Language", langParam)
+		if muTok != "" {
+			req.Header.Set("Media-User-Token", muTok)
+		}
 
-			resp, err := client.Do(req)
-			if err != nil {
-				cancel()
-				continue
-			}
-			bodyBytes, readErr := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			cancel()
-			if readErr != nil || resp.StatusCode != http.StatusOK {
-				continue
-			}
+		resp, err := client.Do(req)
+		if err != nil {
+			return Result{}, false, false
+		}
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			return Result{}, false, false
+		}
 
-			var parsed struct {
-				Data []struct {
-					Attributes map[string]any `json:"attributes"`
-				} `json:"data"`
-			}
-			if json.Unmarshal(bodyBytes, &parsed) != nil || len(parsed.Data) == 0 {
-				continue
-			}
+		var parsed struct {
+			Data []struct {
+				Attributes map[string]any `json:"attributes"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(bodyBytes, &parsed) != nil || len(parsed.Data) == 0 {
+			return Result{}, false, false
+		}
 
-			ttml := extractTTMLString(parsed.Data[0].Attributes, targetLang)
-			if ttml == "" {
-				continue
-			}
+		ttml := extractTTMLString(parsed.Data[0].Attributes, targetLang)
+		if ttml == "" {
+			return Result{}, false, false
+		}
 
-			offsetSec := 0.0
-			if opts.IsAtmos {
-				offsetSec = ExtractSpatialLyricOffset(ttml)
-			}
-			enhanced := ParseTTMLToEnhancedLRC(ttml, targetLang, opts.NoTrans, offsetSec)
-			filtered := FilterValidLyrics(enhanced)
-			if filtered == "" {
-				continue
-			}
+		offsetSec := 0.0
+		if opts.IsAtmos {
+			offsetSec = ExtractSpatialLyricOffset(ttml)
+		}
+		enhanced := ParseTTMLToEnhancedLRC(ttml, targetLang, opts.NoTrans, offsetSec)
+		filtered := FilterValidLyrics(enhanced)
+		if filtered == "" {
+			return Result{}, false, false
+		}
 
-			res := buildLyricsResult(filtered, offsetSec)
-			hasTrans := hasTransRe.MatchString(ttml)
+		return buildLyricsResult(filtered, offsetSec), hasTransRe.MatchString(ttml), true
+	}
+
+	var fallback Result
+	if len(sfList) > 0 {
+		if res, hasTrans, ok := fetchOne(sfList[0], lrcTypes[0]); ok {
 			if opts.NoTrans || hasTrans {
 				putCachedLyrics(cacheKey, res)
 				return res
 			}
-			if fallback.LRC == "" {
-				fallback = res
+			fallback = res
+		}
+	}
+
+	type lrcCand struct {
+		sf    string
+		ltype string
+	}
+	var cands []lrcCand
+	for i, curSF := range sfList {
+		for j, ltype := range lrcTypes {
+			if i == 0 && j == 0 {
+				continue
+			}
+			cands = append(cands, lrcCand{sf: curSF, ltype: ltype})
+		}
+	}
+
+	type candOut struct {
+		res      Result
+		hasTrans bool
+		ok       bool
+	}
+	outs := make([]candOut, len(cands))
+	var wg sync.WaitGroup
+	for idx, c := range cands {
+		wg.Add(1)
+		go func(i int, cand lrcCand) {
+			defer wg.Done()
+			r, ht, ok := fetchOne(cand.sf, cand.ltype)
+			outs[i] = candOut{res: r, hasTrans: ht, ok: ok}
+		}(idx, c)
+	}
+	wg.Wait()
+
+	for _, o := range outs {
+		if o.ok && (opts.NoTrans || o.hasTrans) {
+			putCachedLyrics(cacheKey, o.res)
+			return o.res
+		}
+	}
+	if fallback.LRC == "" {
+		for _, o := range outs {
+			if o.ok {
+				fallback = o.res
+				break
 			}
 		}
 	}

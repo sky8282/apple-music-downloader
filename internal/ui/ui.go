@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/olekukonko/tablewriter"
@@ -44,25 +44,51 @@ type barState struct {
 }
 
 func NewProgressUI(wg *sync.WaitGroup) *ProgressUI {
-	var p *mpb.Progress
+	opts := []mpb.ContainerOption{
+		mpb.WithOutput(os.Stdout),
+		mpb.WithWidth(16),
+		mpb.WithRefreshRate(200 * time.Millisecond),
+	}
 	if wg != nil {
-		p = mpb.New(mpb.WithWaitGroup(wg), mpb.WithOutput(os.Stdout), mpb.WithWidth(60))
-	} else {
-		p = mpb.New(mpb.WithOutput(os.Stdout), mpb.WithWidth(60))
+		opts = append(opts, mpb.WithWaitGroup(wg))
 	}
 	return &ProgressUI{
-		p:    p,
+		p:    mpb.New(opts...),
 		wg:   wg,
 		bars: make(map[int]*barState),
 	}
 }
 
-func truncateString(s string, maxLen int) string {
-	if utf8.RuneCountInString(s) <= maxLen {
+func truncateString(s string, maxCols int) string {
+	width := 0
+	for _, r := range s {
+		if r > 127 {
+			width += 2
+		} else {
+			width++
+		}
+	}
+	if width <= maxCols {
 		return s
 	}
-	r := []rune(s)
-	return string(r[:maxLen-3]) + "..."
+	limit := maxCols - 3
+	if limit < 1 {
+		limit = 1
+	}
+	var out []rune
+	cur := 0
+	for _, r := range s {
+		w := 1
+		if r > 127 {
+			w = 2
+		}
+		if cur+w > limit {
+			break
+		}
+		out = append(out, r)
+		cur += w
+	}
+	return string(out) + "..."
 }
 
 func stripAnsi(str string) string {
@@ -83,7 +109,7 @@ func (pui *ProgressUI) AddTrack(trackIndex, totalTracks int, trackName, qualityS
 		return
 	}
 
-	shortName := truncateString(trackName, 25)
+	shortName := truncateString(trackName, 22)
 	var prefix string
 	if isCrippled {
 		red := color.New(color.FgRed).SprintFunc()
@@ -226,9 +252,14 @@ func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan media.Pr
 	}
 
 	go func() {
-		var hasStartedDecrypting bool = false
-
 		for p := range progressChan {
+			pct := p.Percentage
+			if pct < 0 {
+				pct = 0
+			} else if pct > 100 {
+				pct = 100
+			}
+
 			bs.statusMu.Lock()
 			if bs.isDone {
 				bs.statusMu.Unlock()
@@ -238,9 +269,9 @@ func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan media.Pr
 			bs.account = accountName
 
 			if p.Stage == "decrypt" {
-				if p.Percentage >= 100 {
+				if pct >= 100 {
 					bs.stateTxt = "封装写入完成"
-				} else if p.Percentage == 0 {
+				} else if pct == 0 {
 					bs.stateTxt = "账号等待解密中"
 				} else {
 					bs.stateTxt = "账号封装处理中"
@@ -248,7 +279,7 @@ func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan media.Pr
 				bs.isDecrypt = true
 			} else {
 				bs.isDecrypt = false
-				if p.Percentage >= 100 {
+				if pct >= 100 {
 					bs.stateTxt = "账号封装处理中"
 				} else {
 					bs.stateTxt = "下载解密中"
@@ -256,18 +287,7 @@ func (pui *ProgressUI) HandleProgress(trackIndex int, progressChan chan media.Pr
 			}
 			bs.statusMu.Unlock()
 
-			if p.Stage == "decrypt" {
-				if !hasStartedDecrypting {
-					hasStartedDecrypting = true
-					bs.bar.SetTotal(100, false)
-					bs.bar.SetCurrent(0)
-				}
-				bs.bar.SetCurrent(int64(p.Percentage))
-			} else {
-				hasStartedDecrypting = false
-				bs.bar.SetTotal(100, false)
-				bs.bar.SetCurrent(int64(p.Percentage))
-			}
+			bs.bar.SetCurrent(int64(pct))
 		}
 	}()
 }
@@ -287,8 +307,8 @@ func (pui *ProgressUI) SetDone(trackIndex int, status string) {
 		bs.isDone = true
 		bs.speedStr = ""
 		bs.statusMu.Unlock()
-		bs.bar.SetTotal(100, true)
 		bs.bar.SetCurrent(100)
+		bs.bar.SetTotal(100, true)
 	}
 }
 
@@ -307,7 +327,7 @@ func (pui *ProgressUI) Abort(trackIndex int, status string) {
 		bs.isDone = true
 		bs.speedStr = ""
 		bs.statusMu.Unlock()
-		bs.bar.SetTotal(100, true)
+		bs.bar.Abort(false)
 	}
 }
 

@@ -41,8 +41,10 @@ var (
 	OutputPath     string
 	SharedLock     sync.Mutex
 	DeveloperToken string
-	MaxPathLength  int
-	WrapperClient  *wrapper.Client
+	MaxPathLength     int
+	WrapperClient     *wrapper.Client
+	mediaClientOnce   sync.Once
+	sharedMediaClient *http.Client
 )
 
 type TrackStatus struct {
@@ -106,36 +108,39 @@ func parseCdnIPs() (audioIP, videoIP string) {
 }
 
 func NewMediaHTTPClient() *http.Client {
-	audioIP, videoIP := parseCdnIPs()
-	dialer := &net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   64,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		ForceAttemptHTTP2:     true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err == nil {
-				lowerHost := strings.ToLower(host)
-				if audioIP != "" && strings.Contains(lowerHost, "aod.itunes.apple.com") {
-					addr = net.JoinHostPort(audioIP, port)
-				} else if videoIP != "" && strings.Contains(lowerHost, "mvod.itunes.apple.com") {
-					addr = net.JoinHostPort(videoIP, port)
+	mediaClientOnce.Do(func() {
+		audioIP, videoIP := parseCdnIPs()
+		dialer := &net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		tr := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          256,
+			MaxIdleConnsPerHost:   128,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ForceAttemptHTTP2:     true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err == nil {
+					lowerHost := strings.ToLower(host)
+					if audioIP != "" && strings.Contains(lowerHost, "aod.itunes.apple.com") {
+						addr = net.JoinHostPort(audioIP, port)
+					} else if videoIP != "" && strings.Contains(lowerHost, "mvod.itunes.apple.com") {
+						addr = net.JoinHostPort(videoIP, port)
+					}
 				}
-			}
-			return dialer.DialContext(ctx, network, addr)
-		},
-	}
-	return &http.Client{
-		Transport: tr,
-		Timeout:   120 * time.Second,
-	}
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}
+		sharedMediaClient = &http.Client{
+			Transport: tr,
+			Timeout:   120 * time.Second,
+		}
+	})
+	return sharedMediaClient
 }
 
 func LoadConfig(configPath string) error {

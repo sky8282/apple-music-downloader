@@ -93,15 +93,15 @@ func ParseAudioPlaylist(text, playlistURL, fallbackAdamID string) (*AudioPlaylis
 	if err != nil {
 		return nil, err
 	}
-	adamID := uObj.Query().Get("adamId")
+	adamID := strings.TrimSpace(fallbackAdamID)
+	if adamID == "" {
+		adamID = uObj.Query().Get("adamId")
+	}
 	if adamID == "" {
 		fileName := path.Base(uObj.Path)
 		if m := audioFileAdamRe.FindStringSubmatch(fileName); len(m) >= 2 {
 			adamID = m[1]
 		}
-	}
-	if adamID == "" {
-		adamID = fallbackAdamID
 	}
 
 	var (
@@ -133,11 +133,11 @@ func ParseAudioPlaylist(text, playlistURL, fallbackAdamID string) (*AudioPlaylis
 			if m := audioURIRe.FindStringSubmatch(line); len(m) >= 2 {
 				uri = strings.TrimSpace(m[1])
 			}
-			if method == "NONE" || uri == "" {
+			if method == "NONE" {
 				currentKey = ""
-			} else {
+			} else if strings.HasPrefix(strings.ToLower(uri), "skd://") {
 				currentKey = uri
-				if currentKey != audioFixedKeyURI && keyURI == "" {
+				if !strings.EqualFold(currentKey, audioFixedKeyURI) && keyURI == "" {
 					keyURI = currentKey
 				}
 			}
@@ -182,7 +182,7 @@ func ParseAudioPlaylist(text, playlistURL, fallbackAdamID string) (*AudioPlaylis
 				return nil, err
 			}
 			keyKind := ""
-			if currentKey == audioFixedKeyURI {
+			if strings.EqualFold(currentKey, audioFixedKeyURI) {
 				keyKind = "fixed"
 			} else if currentKey != "" {
 				keyKind = "track"
@@ -212,8 +212,10 @@ func ParseAudioPlaylist(text, playlistURL, fallbackAdamID string) (*AudioPlaylis
 	isLinear := strings.Contains(playlistURL, "linear") || strings.Contains(keyURI, "linear")
 	if isLinear {
 		adamID = "0"
-	} else if m := audioPathAdamRe.FindStringSubmatch(initPiece.URL); len(m) >= 2 {
-		adamID = m[1]
+	} else if adamID == "" {
+		if m := audioPathAdamRe.FindStringSubmatch(initPiece.URL); len(m) >= 2 {
+			adamID = m[1]
+		}
 	}
 
 	needTrackKey := false

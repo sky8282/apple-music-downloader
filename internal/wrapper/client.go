@@ -46,6 +46,12 @@ type TokenResult struct {
 	Raw        map[string]any
 }
 
+type keyInflight struct {
+	done chan struct{}
+	res  *KeyResult
+	err  error
+}
+
 type Client struct {
 	httpClient      *http.Client
 	rinha           *RinhaPool
@@ -54,6 +60,8 @@ type Client struct {
 	deviceIDCache sync.Map
 	keyMu         sync.RWMutex
 	keyCache      map[string]*KeyResult
+	inflightMu    sync.Mutex
+	inflight      map[string]*keyInflight
 }
 
 func NewClient(defaultDeviceID, pythonBin, rinhaScriptPath string) *Client {
@@ -78,6 +86,7 @@ func NewClient(defaultDeviceID, pythonBin, rinhaScriptPath string) *Client {
 		rinha:           NewRinhaPool(pythonBin, rinhaScriptPath),
 		defaultDeviceID: strings.TrimSpace(defaultDeviceID),
 		keyCache:        make(map[string]*KeyResult),
+		inflight:        make(map[string]*keyInflight),
 	}
 }
 
@@ -339,30 +348,57 @@ func (c *Client) FetchKey(ctx context.Context, addrs []string, adamID, skdURI st
 	adamID = strings.TrimSpace(adamID)
 	skdURI = strings.TrimSpace(skdURI)
 
-	if skdURI == FixedKeyURI {
-		if cached, ok := c.getCachedKey("FIXED|" + FixedKeyURI); ok {
-			return cached, nil
+	cacheKey := adamID + "|" + skdURI
+	isFixed := strings.EqualFold(skdURI, FixedKeyURI)
+	if isFixed {
+		cacheKey = "FIXED|" + FixedKeyURI
+	}
+
+	if cached, ok := c.getCachedKey(cacheKey); ok {
+		return cached, nil
+	}
+
+	c.inflightMu.Lock()
+	if call, ok := c.inflight[cacheKey]; ok {
+		c.inflightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.res, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
+	}
+	call := &keyInflight{done: make(chan struct{})}
+	c.inflight[cacheKey] = call
+	c.inflightMu.Unlock()
+
+	defer func() {
+		c.inflightMu.Lock()
+		delete(c.inflight, cacheKey)
+		c.inflightMu.Unlock()
+		close(call.done)
+	}()
+
+	if isFixed {
 		rRes, err := c.rinha.DeriveKey(ctx, "", "", FixedKeyURI)
 		if err != nil {
+			call.err = err
 			return nil, err
 		}
 		kr, err := rinhaResultToKeyResult(rRes)
 		if err != nil {
+			call.err = err
 			return nil, err
 		}
-		c.putCachedKey("FIXED|"+FixedKeyURI, kr)
+		c.putCachedKey(cacheKey, kr)
+		call.res = kr
 		return kr, nil
-	}
-
-	cacheKey := adamID + "|" + skdURI
-	if cached, ok := c.getCachedKey(cacheKey); ok {
-		return cached, nil
 	}
 
 	res, err := c.fetchKeyFromAddrs(ctx, addrs, adamID, skdURI)
 	if err == nil {
 		c.putCachedKey(cacheKey, res)
+		call.res = res
 		return res, nil
 	}
 
@@ -371,10 +407,12 @@ func (c *Client) FetchKey(ctx context.Context, addrs []string, adamID, skdURI st
 		if altID != adamID && altID != "000000000" {
 			if altRes, altErr := c.fetchKeyFromAddrs(ctx, addrs, altID, skdURI); altErr == nil {
 				c.putCachedKey(cacheKey, altRes)
+				call.res = altRes
 				return altRes, nil
 			}
 		}
 	}
+	call.err = err
 	return nil, err
 }
 
@@ -382,89 +420,99 @@ func (c *Client) fetchKeyFromAddrs(ctx context.Context, addrs []string, adamID, 
 	qs := fmt.Sprintf("adamId=%s&uri=%s", url.QueryEscape(adamID), url.QueryEscape(skdURI))
 	var lastErr error = errors.New("无可用 Wrapper 地址")
 
-	for _, addr := range addrs {
-		base := NormalizeBaseURL(addr)
-		if base == "" {
-			continue
-		}
-		u := fmt.Sprintf("%s%s?%s", base, wrapperKeyPath, qs)
-		reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		cancel()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("wrapper /key HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-			continue
-		}
-
-		var outer map[string]any
-		if err := json.Unmarshal(body, &outer); err != nil {
-			lastErr = fmt.Errorf("wrapper 返回非 JSON: %s", strings.TrimSpace(string(body)))
-			continue
-		}
-		if code, ok := checkResponseCode(outer); !ok {
-			msg := pickMapStr(outer, "msg", "error", "message")
-			if msg == "" {
-				msg = strings.TrimSpace(string(body))
-			}
-			lastErr = fmt.Errorf("wrapper 返回错误 code=%d: %s", code, msg)
-			continue
-		}
-
-		root := unwrapDataMap(outer)
-
-		if rawKey := pickMapStr(root, "aesKey", "aes_key", "key"); rawKey != "" {
-			if keyHex, keyBytes, ok := decode16BytesHex(rawKey); ok {
-				rawIV := pickMapStr(root, "aesIv", "aes_iv", "iv")
-				ivHex, ivBytes, _ := decode16BytesHex(rawIV)
-				outURI := pickMapStr(root, "skd_uri", "uri")
-				if outURI == "" {
-					outURI = skdURI
-				}
-				return &KeyResult{
-					Mode:       "cbcs",
-					KeyHex:     keyHex,
-					IVHex:      ivHex,
-					KeyBytes:   keyBytes,
-					IVBytes:    ivBytes,
-					SkdURI:     outURI,
-					IsPrefetch: false,
-				}, nil
+	for round := 0; round < 3; round++ {
+		if round > 0 {
+			backoff := time.Duration(300*round) * time.Millisecond
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		}
-
-		if ck := pickMapStr(root, "contentKey", "content_key", "ckc", "license"); ck != "" {
-			did := c.resolveDeviceID(ctx, base, root, outer)
-			rRes, err := c.rinha.DeriveKey(ctx, ck, did, skdURI)
-			if err != nil {
-				lastErr = fmt.Errorf("rinha 派生密钥失败: %w", err)
+		for _, addr := range addrs {
+			base := NormalizeBaseURL(addr)
+			if base == "" {
 				continue
 			}
-			kr, err := rinhaResultToKeyResult(rRes)
+			u := fmt.Sprintf("%s%s?%s", base, wrapperKeyPath, qs)
+			reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 			if err != nil {
+				cancel()
 				lastErr = err
 				continue
 			}
-			return kr, nil
-		}
+			resp, err := c.httpClient.Do(req)
+			if err != nil {
+				cancel()
+				lastErr = err
+				continue
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			cancel()
+			if readErr != nil {
+				lastErr = readErr
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				lastErr = fmt.Errorf("wrapper /key HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				continue
+			}
 
-		lastErr = fmt.Errorf("wrapper 响应缺少 aesKey / contentKey 字段: %s", strings.TrimSpace(string(body)))
+			var outer map[string]any
+			if err := json.Unmarshal(body, &outer); err != nil {
+				lastErr = fmt.Errorf("wrapper 返回非 JSON: %s", strings.TrimSpace(string(body)))
+				continue
+			}
+			if code, ok := checkResponseCode(outer); !ok {
+				msg := pickMapStr(outer, "msg", "error", "message")
+				if msg == "" {
+					msg = strings.TrimSpace(string(body))
+				}
+				lastErr = fmt.Errorf("wrapper 返回错误 code=%d: %s", code, msg)
+				continue
+			}
+
+			root := unwrapDataMap(outer)
+
+			if rawKey := pickMapStr(root, "aesKey", "aes_key", "key"); rawKey != "" {
+				if keyHex, keyBytes, ok := decode16BytesHex(rawKey); ok {
+					rawIV := pickMapStr(root, "aesIv", "aes_iv", "iv")
+					ivHex, ivBytes, _ := decode16BytesHex(rawIV)
+					outURI := pickMapStr(root, "skd_uri", "uri")
+					if outURI == "" {
+						outURI = skdURI
+					}
+					return &KeyResult{
+						Mode:       "cbcs",
+						KeyHex:     keyHex,
+						IVHex:      ivHex,
+						KeyBytes:   keyBytes,
+						IVBytes:    ivBytes,
+						SkdURI:     outURI,
+						IsPrefetch: false,
+					}, nil
+				}
+			}
+
+			if ck := pickMapStr(root, "contentKey", "content_key", "ckc", "license"); ck != "" {
+				did := c.resolveDeviceID(ctx, base, root, outer)
+				rRes, err := c.rinha.DeriveKey(ctx, ck, did, skdURI)
+				if err != nil {
+					lastErr = fmt.Errorf("rinha 派生密钥失败: %w", err)
+					continue
+				}
+				kr, err := rinhaResultToKeyResult(rRes)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				return kr, nil
+			}
+
+			lastErr = fmt.Errorf("wrapper 响应缺少 aesKey / contentKey 字段: %s", strings.TrimSpace(string(body)))
+		}
 	}
 	return nil, lastErr
 }

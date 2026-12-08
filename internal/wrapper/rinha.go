@@ -19,8 +19,8 @@ import (
 
 const (
 	FixedKeyURI      = "skd://itunes.apple.com/P000000000/s1/e1"
-	rinhaPoolSize    = 3
-	rinhaCallTimeout = 10 * time.Second
+	rinhaPoolSize    = 8
+	rinhaCallTimeout = 30 * time.Second
 )
 
 type RinhaKeyResult struct {
@@ -72,19 +72,22 @@ type RinhaPool struct {
 	pythonBin  string
 	scriptPath string
 	slots      []*rinhaSlot
-	rr         atomic.Uint64
+	free       chan *rinhaSlot
 	reqID      atomic.Uint64
 }
 
 func NewRinhaPool(pythonBin, scriptPath string) *RinhaPool {
 	slots := make([]*rinhaSlot, rinhaPoolSize)
+	free := make(chan *rinhaSlot, rinhaPoolSize)
 	for i := range slots {
 		slots[i] = &rinhaSlot{}
+		free <- slots[i]
 	}
 	return &RinhaPool{
 		pythonBin:  strings.TrimSpace(pythonBin),
 		scriptPath: strings.TrimSpace(scriptPath),
 		slots:      slots,
+		free:       free,
 	}
 }
 
@@ -138,7 +141,7 @@ func (p *RinhaPool) spawnWorker() (*rinhaWorkerProc, error) {
 	py := p.resolvePython()
 
 	cmd := exec.Command(py, script)
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = io.Discard
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("获取 rinha_worker stdin 失败: %w", err)
@@ -213,8 +216,15 @@ func (p *RinhaPool) DeriveKey(ctx context.Context, contentKey, deviceID, skdURI 
 		return nil, err
 	}
 
-	slotIdx := int((p.rr.Add(1) - 1) % uint64(len(p.slots)))
-	slot := p.slots[slotIdx]
+	var slot *rinhaSlot
+	select {
+	case slot = <-p.free:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() {
+		p.free <- slot
+	}()
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
@@ -283,10 +293,19 @@ func (p *RinhaPool) DeriveKey(ctx context.Context, contentKey, deviceID, skdURI 
 func (p *RinhaPool) Warmup(ctx context.Context) {
 	pingPayload, _ := json.Marshal(map[string]any{"id": 0, "op": "ping"})
 	var wg sync.WaitGroup
-	for _, slot := range p.slots {
+	for i := 0; i < len(p.slots); i++ {
 		wg.Add(1)
-		go func(s *rinhaSlot) {
+		go func() {
 			defer wg.Done()
+			var s *rinhaSlot
+			select {
+			case s = <-p.free:
+			case <-ctx.Done():
+				return
+			}
+			defer func() {
+				p.free <- s
+			}()
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s.proc != nil {
@@ -301,7 +320,7 @@ func (p *RinhaPool) Warmup(ctx context.Context) {
 			} else {
 				proc.kill()
 			}
-		}(slot)
+		}()
 	}
 	wg.Wait()
 }
