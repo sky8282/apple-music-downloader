@@ -23,9 +23,12 @@ const (
 	wrapperM3U8Path        = "/m3u8"
 	wrapperKeyPath         = "/key"
 	wrapperTokenPath       = "/token"
+	wrapperRegionsPath     = "/api/regions"
 	wrapperWebPlaybackPath = "/webplayback"
 	wrapperLicensePath     = "/license"
 	wrapperLyricsPath      = "/lyrics"
+	prefetchKeyHex         = "32b8ade1769e26b1ffb8986352793fc6"
+	prefetchIVHex          = "01fd9a7b55fb7021ec2a7421e38a21f7"
 )
 
 var (
@@ -42,6 +45,8 @@ type KeyResult struct {
 	LiteTemplate []byte
 	SkdURI       string
 	IsPrefetch   bool
+	Crypt        *int
+	Skip         *int
 }
 
 type TokenResult struct {
@@ -198,6 +203,63 @@ func pickMapStr(m map[string]any, keys ...string) string {
 	return ""
 }
 
+func pickDeviceID(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range []string{"device_id", "deviceId", "deviceID", "guid", "did", "deviceGuid", "device_guid"} {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		case float64:
+			return fmt.Sprintf("%.0f", v)
+		case int64:
+			return fmt.Sprintf("%d", v)
+		case uint64:
+			return fmt.Sprintf("%d", v)
+		}
+	}
+	return ""
+}
+
+func pickIntPtr(m map[string]any, key string) *int {
+	if m == nil {
+		return nil
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case float64:
+		n := int(v)
+		return &n
+	case int:
+		n := v
+		return &n
+	case int64:
+		n := int(v)
+		return &n
+	}
+	return nil
+}
+
+func pickBool(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	if b, ok := m[key].(bool); ok {
+		return b
+	}
+	return false
+}
+
 func unwrapDataMap(outer map[string]any) map[string]any {
 	if outer == nil {
 		return nil
@@ -241,6 +303,49 @@ func decode16BytesHex(raw string) (string, []byte, bool) {
 	return "", nil, false
 }
 
+func (c *Client) FetchManagerRegions(ctx context.Context, managerURL string) ([]string, error) {
+	base := NormalizeBaseURL(managerURL)
+	if base == "" {
+		return nil, errors.New("manager 地址为空")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	req, err := prepareWrapperRequest(reqCtx, base+wrapperRegionsPath)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("manager /api/regions HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Regions []string `json:"regions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(payload.Regions))
+	var out []string
+	for _, r := range payload.Regions {
+		sf := strings.ToLower(strings.TrimSpace(r))
+		if sf == "" {
+			continue
+		}
+		if _, ok := seen[sf]; ok {
+			continue
+		}
+		seen[sf] = struct{}{}
+		out = append(out, sf)
+	}
+	return out, nil
+}
+
 func (c *Client) FetchTokens(ctx context.Context, addr string) (*TokenResult, error) {
 	base := NormalizeBaseURL(addr)
 	if base == "" {
@@ -259,11 +364,19 @@ func (c *Client) FetchTokens(ctx context.Context, addr string) (*TokenResult, er
 	}
 	defer resp.Body.Close()
 
+	hdrDid := strings.TrimSpace(resp.Header.Get("X-Device-Id"))
+	if hdrDid == "" {
+		hdrDid = strings.TrimSpace(resp.Header.Get("Device-Id"))
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if hdrDid != "" {
+			c.deviceIDCache.Store(base, hdrDid)
+		}
 		return nil, fmt.Errorf("wrapper /token HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var outer map[string]any
@@ -274,7 +387,13 @@ func (c *Client) FetchTokens(ctx context.Context, addr string) (*TokenResult, er
 		return nil, fmt.Errorf("wrapper /token returned code %d", code)
 	}
 	root := unwrapDataMap(outer)
-	did := pickMapStr(root, "device_id", "deviceId", "deviceID", "guid")
+	did := pickDeviceID(root)
+	if did == "" {
+		did = pickDeviceID(outer)
+	}
+	if did == "" {
+		did = hdrDid
+	}
 	if did != "" {
 		c.deviceIDCache.Store(base, did)
 	}
@@ -287,11 +406,11 @@ func (c *Client) FetchTokens(ctx context.Context, addr string) (*TokenResult, er
 }
 
 func (c *Client) resolveDeviceID(ctx context.Context, base string, root, outer map[string]any) string {
-	if did := pickMapStr(root, "device_id", "deviceId", "deviceID", "guid", "did", "deviceGuid", "device_guid"); did != "" {
+	if did := pickDeviceID(root); did != "" {
 		c.deviceIDCache.Store(base, did)
 		return did
 	}
-	if did := pickMapStr(outer, "device_id", "deviceId", "deviceID", "guid", "did", "deviceGuid", "device_guid"); did != "" {
+	if did := pickDeviceID(outer); did != "" {
 		c.deviceIDCache.Store(base, did)
 		return did
 	}
@@ -299,14 +418,18 @@ func (c *Client) resolveDeviceID(ctx context.Context, base string, root, outer m
 		return c.defaultDeviceID
 	}
 	if v, ok := c.deviceIDCache.Load(base); ok {
-		if s, ok := v.(string); ok {
+		if s, ok := v.(string); ok && s != "" {
 			return s
 		}
 	}
 	if tok, err := c.FetchTokens(ctx, base); err == nil && tok != nil && tok.DeviceID != "" {
 		return tok.DeviceID
 	}
-	c.deviceIDCache.Store(base, "")
+	if v, ok := c.deviceIDCache.Load(base); ok {
+		if s, ok := v.(string); ok && s != "" {
+			return s
+		}
+	}
 	return ""
 }
 
@@ -410,10 +533,26 @@ func (c *Client) FetchKey(ctx context.Context, addrs []string, adamID, skdURI st
 	adamID = strings.TrimSpace(adamID)
 	skdURI = strings.TrimSpace(skdURI)
 
-	cacheKey := adamID + "|" + skdURI
-	isFixed := strings.EqualFold(skdURI, FixedKeyURI)
-	if isFixed {
-		cacheKey = "FIXED|" + FixedKeyURI
+	if strings.EqualFold(skdURI, FixedKeyURI) {
+		keyBytes, _ := hex.DecodeString(prefetchKeyHex)
+		ivBytes, _ := hex.DecodeString(prefetchIVHex)
+		return &KeyResult{
+			Mode:       "cbcs",
+			KeyHex:     prefetchKeyHex,
+			IVHex:      prefetchIVHex,
+			KeyBytes:   keyBytes,
+			IVBytes:    ivBytes,
+			SkdURI:     skdURI,
+			IsPrefetch: true,
+		}, nil
+	}
+
+	cacheKey := skdURI
+	if cacheKey == "" {
+		cacheKey = adamID
+	}
+	if len(addrs) > 0 && strings.Contains(addrs[0], "@") {
+		cacheKey = "compat|" + strings.TrimSpace(addrs[0]) + "|" + adamID + "|" + skdURI
 	}
 
 	if cached, ok := c.getCachedKey(cacheKey); ok {
@@ -440,22 +579,6 @@ func (c *Client) FetchKey(ctx context.Context, addrs []string, adamID, skdURI st
 		c.inflightMu.Unlock()
 		close(call.done)
 	}()
-
-	if isFixed {
-		rRes, err := c.rinha.DeriveKey(ctx, "", "", FixedKeyURI)
-		if err != nil {
-			call.err = err
-			return nil, err
-		}
-		kr, err := rinhaResultToKeyResult(rRes)
-		if err != nil {
-			call.err = err
-			return nil, err
-		}
-		c.putCachedKey(cacheKey, kr)
-		call.res = kr
-		return kr, nil
-	}
 
 	res, err := c.fetchKeyFromAddrs(ctx, addrs, adamID, skdURI)
 	if err == nil {
@@ -538,7 +661,13 @@ func (c *Client) fetchKeyFromAddrs(ctx context.Context, addrs []string, adamID, 
 
 			root := unwrapDataMap(outer)
 
-			if rawKey := pickMapStr(root, "aesKey", "aes_key", "key", "contentKey", "content_key", "data"); rawKey != "" {
+			rawKey := pickMapStr(root, "aesKey", "aes_key", "key", "contentKey", "content_key", "data")
+			if rawKey == "" {
+				if directStr, ok := outer["data"].(string); ok {
+					rawKey = strings.TrimSpace(directStr)
+				}
+			}
+			if rawKey != "" {
 				if keyHex, keyBytes, ok := decode16BytesHex(rawKey); ok {
 					rawIV := pickMapStr(root, "aesIv", "aes_iv", "iv")
 					ivHex, ivBytes, _ := decode16BytesHex(rawIV)
@@ -553,20 +682,36 @@ func (c *Client) fetchKeyFromAddrs(ctx context.Context, addrs []string, adamID, 
 						KeyBytes:   keyBytes,
 						IVBytes:    ivBytes,
 						SkdURI:     outURI,
-						IsPrefetch: false,
+						IsPrefetch: pickBool(root, "is_prefetch"),
+						Crypt:      pickIntPtr(root, "crypt"),
+						Skip:       pickIntPtr(root, "skip"),
 					}, nil
 				}
 			}
 
-			if root != nil && root["ctx"] != nil && root["state"] != nil {
-				tmplJSON, err := json.Marshal(root)
-				if err != nil {
-					lastErr = fmt.Errorf("序列化 Lite 模板失败: %w", err)
-					continue
-				}
+			ctxStr := pickMapStr(root, "ctx")
+			stateStr := pickMapStr(root, "state")
+			if ctxStr != "" && stateStr != "" {
 				outURI := pickMapStr(root, "keyUri", "skd_uri", "uri")
 				if outURI == "" {
 					outURI = skdURI
+				}
+				liteObj := map[string]any{
+					"mode":        "lite",
+					"ctx":         ctxStr,
+					"state":       stateStr,
+					"skd_uri":     outURI,
+					"is_prefetch": false,
+				}
+				for _, reg := range []string{"rcx", "rax", "rdx", "r9", "rbp"} {
+					if val, ok := root[reg]; ok && val != nil {
+						liteObj[reg] = val
+					}
+				}
+				tmplJSON, err := json.Marshal(liteObj)
+				if err != nil {
+					lastErr = fmt.Errorf("序列化 Lite 模板失败: %w", err)
+					continue
 				}
 				return &KeyResult{
 					Mode:         "lite",

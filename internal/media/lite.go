@@ -11,6 +11,8 @@ type AudioKey struct {
 	Key          []byte
 	IV           []byte
 	LiteTemplate []byte
+	Crypt        *int
+	Skip         *int
 }
 
 type LiteKeyResolver interface {

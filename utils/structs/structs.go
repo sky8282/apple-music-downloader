@@ -17,6 +17,7 @@ type ConfigSet struct {
 	Accounts                []Account `yaml:"accounts"`
 	Language                string    `yaml:"language"`
 	AlacToFlac              bool      `yaml:"alac-to-flac"`
+	WrapperManagerURL       string    `yaml:"wrapper-manager-url"`
 	DeviceID                string    `yaml:"device-id"`
 	RinhaPython             string    `yaml:"rinha-python"`
 	RinhaWorkerScript       string    `yaml:"rinha-worker-script"`

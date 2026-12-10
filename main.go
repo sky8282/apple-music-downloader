@@ -54,8 +54,11 @@ func extractListenPortFromConfig(configPath string) string {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "listen-port:") {
 			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "listen-port:"))
+			if idx := strings.Index(val, "#"); idx != -1 {
+				val = strings.TrimSpace(val[:idx])
+			}
 			val = strings.Trim(val, `"'`)
-			if val != "" {
+			if strings.Contains(val, "://") && strings.Contains(val, "@") {
 				return val
 			}
 		}
@@ -64,7 +67,12 @@ func extractListenPortFromConfig(configPath string) string {
 }
 
 func buildStatusURLAndToken(rawListenPort, apiKey string) (string, string, string, error) {
+	keyInput := strings.TrimSpace(apiKey)
 	src := strings.TrimSpace(rawListenPort)
+	if strings.Contains(keyInput, "://") {
+		src = keyInput
+		keyInput = ""
+	}
 	if src == "" {
 		src = "https://wm.wol.moe"
 	}
@@ -75,7 +83,7 @@ func buildStatusURLAndToken(rawListenPort, apiKey string) (string, string, strin
 	if err != nil {
 		return "", "", "", err
 	}
-	token := strings.TrimSpace(apiKey)
+	token := keyInput
 	if token == "" && u.User != nil {
 		token = u.User.Username()
 	}
@@ -85,13 +93,14 @@ func buildStatusURLAndToken(rawListenPort, apiKey string) (string, string, strin
 	if scheme == "" {
 		scheme = "https"
 	}
+	basePath := strings.TrimRight(u.Path, "/")
 
 	updatedListenPort := rawListenPort
-	if strings.TrimSpace(apiKey) != "" && host != "" {
-		updatedListenPort = fmt.Sprintf("%s://%s@%s", scheme, token, host)
+	if token != "" && host != "" {
+		updatedListenPort = fmt.Sprintf("%s://%s@%s%s", scheme, token, host, basePath)
 	}
 
-	u.Path = "/status"
+	u.Path = basePath + "/status"
 	u.RawQuery = ""
 	return u.String(), token, updatedListenPort, nil
 }

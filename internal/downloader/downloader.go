@@ -69,6 +69,8 @@ func (r *wrapperKeyResolver) ResolveAudioKeyFull(ctx context.Context, adamID, sk
 		Key:          res.KeyBytes,
 		IV:           res.IVBytes,
 		LiteTemplate: res.LiteTemplate,
+		Crypt:        res.Crypt,
+		Skip:         res.Skip,
 	}, nil
 }
 
@@ -90,11 +92,14 @@ func buildWrapperAddrs(primary *structs.Account, workingAccounts []structs.Accou
 		appendUnique(primary.ListenPort)
 	}
 	if core.Config.GlobalDecryption {
-		for _, acc := range workingAccounts {
-			appendUnique(acc.ListenPort)
-		}
-		for _, acc := range core.Config.Accounts {
-			appendUnique(acc.ListenPort)
+		if len(workingAccounts) > 0 {
+			for _, acc := range workingAccounts {
+				appendUnique(acc.ListenPort)
+			}
+		} else {
+			for _, acc := range core.Config.Accounts {
+				appendUnique(acc.ListenPort)
+			}
 		}
 	}
 	return addrs

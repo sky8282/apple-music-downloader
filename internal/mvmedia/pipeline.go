@@ -48,6 +48,10 @@ type MVDownloadOptions struct {
 }
 
 func parseWebPlaybackMasterURL(raw []byte) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" && !strings.HasPrefix(trimmed, "{") && strings.Contains(strings.ToLower(trimmed), ".m3u8") {
+		return trimmed, nil
+	}
 	var parsed struct {
 		HLSPlaylistURL string `json:"hls-playlist-url"`
 		URL            string `json:"url"`
@@ -258,12 +262,19 @@ func acquirePlayReadyKey(ctx context.Context, client *http.Client, prCDM *PlayRe
 		format := StationLicenseFormat(keyServerURL)
 		body := BuildStationLicenseBody(format, adamID, challengeB64, prURI, "playready", nil)
 		respMap, err := requestAppleWebLicense(ctx, client, keyServerURL, body, devToken, mut)
-		if err != nil {
-			return zero, err
+		if err == nil {
+			licenseB64, err = ExtractStationLicense(format, respMap)
 		}
-		licenseB64, err = ExtractStationLicense(format, respMap)
-		if err != nil {
-			return zero, err
+		if err != nil || licenseB64 == "" {
+			if licenseFetcher != nil {
+				if lic, wErr := licenseFetcher(ctx, adamID, challengeB64, prURI, "pr"); wErr == nil && lic != "" {
+					licenseB64 = lic
+					err = nil
+				}
+			}
+			if err != nil {
+				return zero, err
+			}
 		}
 	} else {
 		reqBody := map[string]any{

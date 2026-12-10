@@ -212,10 +212,8 @@ func ParseAudioPlaylist(text, playlistURL, fallbackAdamID string) (*AudioPlaylis
 	isLinear := strings.Contains(playlistURL, "linear") || strings.Contains(keyURI, "linear")
 	if isLinear {
 		adamID = "0"
-	} else if adamID == "" {
-		if m := audioPathAdamRe.FindStringSubmatch(initPiece.URL); len(m) >= 2 {
-			adamID = m[1]
-		}
+	} else if m := audioPathAdamRe.FindStringSubmatch(initPiece.URL); len(m) >= 2 {
+		adamID = m[1]
 	}
 
 	needTrackKey := false
@@ -413,21 +411,25 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	}
 
 	var (
-		initRaw    []byte
-		fixedKey   []byte
-		fixedIV    []byte
-		fixedLite  *LiteTemplate
-		trackKey   []byte
-		trackIV    []byte
-		trackLite  *LiteTemplate
-		initErr    error
-		fixedErr   error
-		trackErr   error
-		netBytes   atomic.Int64
-		doneBytes  atomic.Int64
-		repairedN  atomic.Int64
-		startTime  = time.Now()
-		lastReport atomic.Int64
+		initRaw       []byte
+		fixedKey      []byte
+		fixedIV       []byte
+		fixedLite     *LiteTemplate
+		fixedCryptPtr *int
+		fixedSkipPtr  *int
+		trackKey      []byte
+		trackIV       []byte
+		trackLite     *LiteTemplate
+		trackCryptPtr *int
+		trackSkipPtr  *int
+		initErr       error
+		fixedErr      error
+		trackErr      error
+		netBytes      atomic.Int64
+		doneBytes     atomic.Int64
+		repairedN     atomic.Int64
+		startTime     = time.Now()
+		lastReport    atomic.Int64
 	)
 
 	sendProgress := func(stage string, force bool) {
@@ -482,6 +484,8 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 			}
 			fixedKey = ak.Key
 			fixedIV = ak.IV
+			fixedCryptPtr = ak.Crypt
+			fixedSkipPtr = ak.Skip
 			if len(ak.LiteTemplate) > 0 {
 				fixedLite, fixedErr = ParseLiteTemplate(ak.LiteTemplate)
 			}
@@ -498,6 +502,8 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 			}
 			trackKey = ak.Key
 			trackIV = ak.IV
+			trackCryptPtr = ak.Crypt
+			trackSkipPtr = ak.Skip
 			if len(ak.LiteTemplate) > 0 {
 				trackLite, trackErr = ParseLiteTemplate(ak.LiteTemplate)
 			}
@@ -516,11 +522,33 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	}
 
 	protInfo, _ := ExtractInitProtectionInfo(initRaw)
-	if len(fixedIV) == 0 && len(protInfo.ConstantIV) == 16 {
-		fixedIV = protInfo.ConstantIV
+	if len(fixedIV) == 0 {
+		if len(protInfo.ConstantIV) == 16 {
+			fixedIV = protInfo.ConstantIV
+		} else {
+			fixedIV = make([]byte, 16)
+		}
 	}
-	if len(trackIV) == 0 && len(protInfo.ConstantIV) == 16 {
-		trackIV = protInfo.ConstantIV
+	if len(trackIV) == 0 {
+		if len(protInfo.ConstantIV) == 16 {
+			trackIV = protInfo.ConstantIV
+		} else {
+			trackIV = make([]byte, 16)
+		}
+	}
+	fixedCrypt, fixedSkip := protInfo.CryptBlocks, protInfo.SkipBlocks
+	if fixedCryptPtr != nil && *fixedCryptPtr >= 0 {
+		fixedCrypt = uint32(*fixedCryptPtr)
+	}
+	if fixedSkipPtr != nil && *fixedSkipPtr >= 0 {
+		fixedSkip = uint32(*fixedSkipPtr)
+	}
+	trackCrypt, trackSkip := protInfo.CryptBlocks, protInfo.SkipBlocks
+	if trackCryptPtr != nil && *trackCryptPtr >= 0 {
+		trackCrypt = uint32(*trackCryptPtr)
+	}
+	if trackSkipPtr != nil && *trackSkipPtr >= 0 {
+		trackSkip = uint32(*trackSkipPtr)
 	}
 
 	PatchInitInPlace(initRaw)
@@ -652,10 +680,13 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 
 				var k, iv []byte
 				var lite *LiteTemplate
+				var cBlocks, sBlocks uint32
 				if piece.KeyKind == "fixed" {
 					k, iv, lite = fixedKey, fixedIV, fixedLite
+					cBlocks, sBlocks = fixedCrypt, fixedSkip
 				} else if piece.KeyKind == "track" && !isLinear {
 					k, iv, lite = trackKey, trackIV, trackLite
+					cBlocks, sBlocks = trackCrypt, trackSkip
 				}
 
 				fragDelta := totalDelta
@@ -669,7 +700,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 				if lite != nil {
 					decErr = DecryptLiteFragmentInPlace(raw, lite, fragDelta, fragForceSDI)
 				} else {
-					decErr = DecryptFragmentInPlace(raw, k, iv, protInfo.CryptBlocks, protInfo.SkipBlocks, fragDelta, fragForceSDI)
+					decErr = DecryptFragmentInPlace(raw, k, iv, cBlocks, sBlocks, fragDelta, fragForceSDI)
 				}
 				if decErr != nil {
 					setErr(fmt.Errorf("解密分片 %d 失败: %w", idx, decErr))

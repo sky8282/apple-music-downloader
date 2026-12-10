@@ -162,6 +162,33 @@ func LoadConfig(configPath string) error {
 	green := color.New(color.FgGreen).SprintFunc()
 	red := color.New(color.FgRed).SprintFunc()
 
+	WrapperClient = wrapper.NewClient(Config.DeviceID, Config.RinhaPython, Config.RinhaWorkerScript)
+
+	mgrURL := strings.TrimSpace(Config.WrapperManagerURL)
+	if mgrURL == "" {
+		mgrURL = strings.TrimSpace(os.Getenv("WRAPPER_MANAGER_URL"))
+	}
+	if mgrURL != "" {
+		if liveRegions, mgrErr := WrapperClient.FetchManagerRegions(context.Background(), mgrURL); mgrErr == nil && len(liveRegions) > 0 {
+			existing := make(map[string]struct{}, len(Config.Accounts))
+			for _, acc := range Config.Accounts {
+				existing[strings.ToLower(strings.TrimSpace(acc.Storefront))] = struct{}{}
+			}
+			base := strings.TrimRight(wrapper.NormalizeBaseURL(mgrURL), "/")
+			for _, sf := range liveRegions {
+				if _, ok := existing[sf]; ok {
+					continue
+				}
+				existing[sf] = struct{}{}
+				Config.Accounts = append(Config.Accounts, structs.Account{
+					Name:       strings.ToUpper(sf),
+					Storefront: sf,
+					ListenPort: fmt.Sprintf("%s/region/%s", base, sf),
+				})
+			}
+		}
+	}
+
 	if len(Config.Accounts) == 0 {
 		return errors.New(red("配置错误: 'accounts' 列表为空，请在 config.yaml 中至少配置一个账户"))
 	}
@@ -191,9 +218,6 @@ func LoadConfig(configPath string) error {
 
 	fmt.Printf("%s : %s\n", green("\n全区域账号解密"), red(Config.GlobalDecryption))
 	fmt.Printf("%s : %s\n", green("ALAC 转 FLAC"), red(Config.AlacToFlac))
-
-	WrapperClient = wrapper.NewClient(Config.DeviceID, Config.RinhaPython, Config.RinhaWorkerScript)
-	go WrapperClient.Warmup(context.Background())
 
 	useAutoDetect := true
 	if Config.MaxPathLength > 0 {
@@ -226,7 +250,7 @@ func LoadConfig(configPath string) error {
 	if Config.GetAccountFromDevice {
 		for i := range Config.Accounts {
 			port := strings.TrimSpace(Config.Accounts[i].ListenPort)
-			if port == "" {
+			if port == "" || strings.Contains(port, "@") {
 				continue
 			}
 			tokRes, err := WrapperClient.FetchTokens(context.Background(), port)

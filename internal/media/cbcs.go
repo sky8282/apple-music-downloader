@@ -520,7 +520,7 @@ func DecryptFragmentInPlace(bytes, key, iv []byte, cryptBlocks, skipBlocks uint3
 	if len(bytes) < 8 {
 		return nil
 	}
-	hasKey := len(key) == 16 && len(iv) == 16
+	hasKey := len(key) == 16
 	var block cipher.Block
 	var defaultIV [16]byte
 	if hasKey {
@@ -529,7 +529,9 @@ func DecryptFragmentInPlace(bytes, key, iv []byte, cryptBlocks, skipBlocks uint3
 		if err != nil {
 			return err
 		}
-		copy(defaultIV[:], iv)
+		if len(iv) == 16 {
+			copy(defaultIV[:], iv)
+		}
 	}
 
 	pos := 0
