@@ -46,6 +46,10 @@ go mod tidy
 ```text
 https://github.com/SyngUp/Hiro
 ```
+* Hiro 管理器地址
+```text
+https://github.com/sky8282/Hiro-manager
+```
 *   rinha 解密模块
 ```text
 https://github.com/SyngUp/Rinha
