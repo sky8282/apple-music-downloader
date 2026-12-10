@@ -41,14 +41,10 @@ Original script by Sorrow. Modified by me to include some fixes and improvements
 ```text
 go mod tidy
 ```
-### 解密端使用 native-lite +本地 rinha 解密模块，兼容 Temari 模式
-* native-lite 原版
+### 解密端使用 Hiro +本地 rinha 解密模块，兼容 Temari 模式
+* Hiro 地址
 ```text
-https://github.com/AMDL-Web/native-lite
-```
-*  native-lite 兼容 Debian 12
-```text
-https://github.com/sky8282/native-lite
+https://github.com/SyngUp/Hiro
 ```
 *   rinha 解密模块
 ```text
