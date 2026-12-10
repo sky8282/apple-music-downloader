@@ -23,7 +23,6 @@ const (
 	wrapperM3U8Path        = "/m3u8"
 	wrapperKeyPath         = "/key"
 	wrapperTokenPath       = "/token"
-	wrapperRegionsPath     = "/api/regions"
 	wrapperWebPlaybackPath = "/webplayback"
 	wrapperLicensePath     = "/license"
 	wrapperLyricsPath      = "/lyrics"
@@ -301,49 +300,6 @@ func decode16BytesHex(raw string) (string, []byte, bool) {
 		}
 	}
 	return "", nil, false
-}
-
-func (c *Client) FetchManagerRegions(ctx context.Context, managerURL string) ([]string, error) {
-	base := NormalizeBaseURL(managerURL)
-	if base == "" {
-		return nil, errors.New("manager 地址为空")
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	req, err := prepareWrapperRequest(reqCtx, base+wrapperRegionsPath)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("manager /api/regions HTTP %d", resp.StatusCode)
-	}
-	var payload struct {
-		Regions []string `json:"regions"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-	seen := make(map[string]struct{}, len(payload.Regions))
-	var out []string
-	for _, r := range payload.Regions {
-		sf := strings.ToLower(strings.TrimSpace(r))
-		if sf == "" {
-			continue
-		}
-		if _, ok := seen[sf]; ok {
-			continue
-		}
-		seen[sf] = struct{}{}
-		out = append(out, sf)
-	}
-	return out, nil
 }
 
 func (c *Client) FetchTokens(ctx context.Context, addr string) (*TokenResult, error) {
