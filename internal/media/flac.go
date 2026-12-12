@@ -254,18 +254,20 @@ func planFlacSubframe(data []int64, subBits uint8, scratch *[]uint64) (flacSubPl
 				chosenK := est
 				for k := kMin; k <= kMax; k++ {
 					var c uint64
+					aborted := false
 					for _, f := range slice {
 						add := (f >> k) + 1 + uint64(k)
 						if math.MaxUint64-c < add {
-							c = math.MaxUint64
+							aborted = true
 							break
 						}
 						c += add
 						if c >= partBest || baseBits+resBits+c >= bestBits {
+							aborted = true
 							break
 						}
 					}
-					if c < partBest {
+					if !aborted && c < partBest {
 						partBest = c
 						chosenK = k
 					}
@@ -363,9 +365,6 @@ func writeFlacSubframe(w *flacBitWriter, data []int64, subBits uint8, plan flacS
 					folded = uint64(r) * 2
 				}
 				q := folded >> k
-				if q > 1<<20 {
-					q = 1 << 20
-				}
 				w.writeZeros(q)
 				w.write(1, 1)
 				if k > 0 {
@@ -601,10 +600,30 @@ func (e *FlacStreamEncoder) buildStreamInfo(md5Digest [16]byte) [34]byte {
 		if mb > 65535 {
 			mb = 65535
 		}
-		minB = uint16(mb)
+		minB = 16
+		if mb < 16 {
+			minB = uint16(mb)
+		}
 		maxB = uint16(mb)
 		minF = 0
 		maxF = 0
+	} else {
+		if minB == math.MaxUint16 || minB < 16 {
+			minB = 16
+		}
+		if maxB < 16 {
+			maxB = 16
+		}
+		if minB > maxB {
+			minB = maxB
+		}
+		if minB == maxB {
+			if maxB > 16 {
+				minB = 16
+			} else {
+				maxB = 17
+			}
+		}
 	}
 	binary.BigEndian.PutUint16(info[0:2], minB)
 	binary.BigEndian.PutUint16(info[2:4], maxB)
@@ -740,7 +759,7 @@ func (e *FlacStreamEncoder) encodePacket(packet []byte) error {
 
 	s16 := uint16(samples)
 	flen := uint32(len(e.frameBuf))
-	if s16 < e.minBlock {
+	if s16 >= 16 && s16 < e.minBlock {
 		e.minBlock = s16
 	}
 	if s16 > e.maxBlockSeen {
@@ -786,7 +805,9 @@ func (e *FlacStreamEncoder) TranscodeFragment(fragment []byte) ([]byte, error) {
 		}
 		pos = b.end
 	}
-	return e.outBuf, nil
+	out := make([]byte, len(e.outBuf))
+	copy(out, e.outBuf)
+	return out, nil
 }
 
 func (e *FlacStreamEncoder) transcodeMoofMdat(bytes []byte, moof, mdat boxHdr) error {

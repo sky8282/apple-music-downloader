@@ -20,8 +20,8 @@ const (
 	alacQBShift       = 9
 	alacQB            = 1 << alacQBShift
 	alacMMulShift     = 2
-	alacMDenShift     = 9
-	alacMOff          = 4
+	alacMDenShift     = 6
+	alacMOff          = 16
 	alacBitOff        = 24
 	alacMaxPrefix     = 9
 	alacMaxMeanClamp  = 0xffff
@@ -242,17 +242,18 @@ func alacDynDecomp(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, out []in
 		out[c] = del
 		c++
 
-		mb = pb*(n+zmode) + mb - ((pb * mb) >> alacQBShift)
-		if n > alacMaxMeanClamp {
+		if ndecode > alacMaxMeanClamp {
 			mb = alacMeanClampVal
+		} else {
+			mb = pb*ndecode + mb - ((pb * mb) >> alacQBShift)
 		}
 		zmode = 0
 
 		if ((mb << alacMMulShift) < alacQB) && c < numSamples {
 			zmode = 1
 			kz := alacLead32(mb) - alacBitOff + ((mb + alacMOff) >> alacMDenShift)
-			if kz > 16 {
-				kz = 16
+			if kz > kb {
+				kz = kb
 			}
 			mz := ((uint32(1) << kz) - 1) & 0xffff
 			run := int(r.dynGet(mz, kz, 16))
@@ -336,7 +337,7 @@ func alacUnpcBlock(pc1, out []int32, coefs []int16, numActive int, chanBits, den
 				dd := top - out[j-1-k]
 				sgn := alacSignOfInt(dd)
 				coefs[k] += int16(sgn)
-				del0 += int32(numActive-k) * ((sgn * dd) >> denShift)
+				del0 -= int32(numActive-k) * ((-sgn * dd) >> denShift)
 				if del0 >= 0 {
 					break
 				}

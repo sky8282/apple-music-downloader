@@ -266,6 +266,58 @@ func shiftChunkOffsetsInPlace(u8 []byte, start, end int, threshold int64, delta 
 	}
 }
 
+func rewriteAudioFtyp(u8 []byte, topBoxes, moovBoxes []boxHdr) ([]byte, int, int, bool) {
+	ftyp, ok := findBox(topBoxes, [4]byte{'f', 't', 'y', 'p'})
+	if !ok || ftyp.dataStart+8 > ftyp.end {
+		return u8, 0, 0, false
+	}
+	hasAudio := false
+	hasVideo := false
+	for _, trak := range moovBoxes {
+		if trak.btype != [4]byte{'t', 'r', 'a', 'k'} {
+			continue
+		}
+		mdia, ok := findBox(readChildBoxes(u8, trak.dataStart, trak.end), [4]byte{'m', 'd', 'i', 'a'})
+		if !ok {
+			continue
+		}
+		hdlr, ok := findBox(readChildBoxes(u8, mdia.dataStart, mdia.end), [4]byte{'h', 'd', 'l', 'r'})
+		if !ok || hdlr.dataStart+12 > hdlr.end {
+			continue
+		}
+		switch string(u8[hdlr.dataStart+8 : hdlr.dataStart+12]) {
+		case "soun":
+			hasAudio = true
+		case "vide":
+			hasVideo = true
+		}
+	}
+	if !hasAudio || hasVideo {
+		return u8, 0, 0, false
+	}
+
+	newFtyp := []byte{
+		0, 0, 0, 32,
+		'f', 't', 'y', 'p',
+		'M', '4', 'A', ' ',
+		0, 0, 0, 1,
+		'M', '4', 'A', ' ',
+		'm', 'p', '4', '2',
+		'i', 's', 'o', 'm',
+		'i', 's', 'o', '5',
+	}
+	if bytes.Equal(u8[ftyp.start:ftyp.end], newFtyp) {
+		return u8, 0, 0, false
+	}
+
+	delta := len(newFtyp) - (ftyp.end - ftyp.start)
+	out := make([]byte, 0, len(u8)+delta)
+	out = append(out, u8[:ftyp.start]...)
+	out = append(out, newFtyp...)
+	out = append(out, u8[ftyp.end:]...)
+	return out, delta, ftyp.start, true
+}
+
 func InjectMP4Tags(input []byte, meta MP4Metadata, coverBuf []byte, baseOffset int64) (out []byte, totalDelta int64, stsdMerged bool) {
 	u8 := make([]byte, len(input))
 	copy(u8, input)
@@ -277,9 +329,27 @@ func InjectMP4Tags(input []byte, meta MP4Metadata, coverBuf []byte, baseOffset i
 		return u8, 0, false
 	}
 
+	moovBoxes := readChildBoxes(u8, moov.dataStart, moov.end)
+	if newU8, ftypDelta, ftypStart, changed := rewriteAudioFtyp(u8, topBoxes, moovBoxes); changed {
+		u8 = newU8
+		if ftypDelta != 0 {
+			for _, top := range readChildBoxes(u8, 0, len(u8)) {
+				if top.btype == [4]byte{'m', 'o', 'o', 'f'} {
+					patchMoofTFHD(u8, top, int64(ftypDelta), false)
+				}
+			}
+			shiftChunkOffsetsInPlace(u8, 0, len(u8), baseOffset+int64(ftypStart)+1, int64(ftypDelta))
+			topBoxes = readChildBoxes(u8, 0, len(u8))
+			moov, ok = findBox(topBoxes, [4]byte{'m', 'o', 'o', 'v'})
+			if !ok {
+				return u8, int64(len(u8) - origLen), false
+			}
+			moovBoxes = readChildBoxes(u8, moov.dataStart, moov.end)
+		}
+	}
+
 	stsdDelta := 0
 	var removeRegions []removeRegion
-	moovBoxes := readChildBoxes(u8, moov.dataStart, moov.end)
 	for _, trak := range moovBoxes {
 		if trak.btype != [4]byte{'t', 'r', 'a', 'k'} {
 			continue
