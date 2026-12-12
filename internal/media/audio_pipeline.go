@@ -368,12 +368,11 @@ func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece Au
 	return nil, lastErr
 }
 
-func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioDownloadResult, error) {
-	client := opts.HTTPClient
+func FetchAudioPlaylist(ctx context.Context, client *http.Client, m3u8URL, adamID string) (*AudioPlaylist, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.M3U8URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m3u8URL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -389,8 +388,15 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("音频 M3U8 HTTP %d", resp.StatusCode)
 	}
+	return ParseAudioPlaylist(string(m3u8Bytes), resp.Request.URL.String(), adamID)
+}
 
-	pl, err := ParseAudioPlaylist(string(m3u8Bytes), resp.Request.URL.String(), opts.AdamID)
+func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioDownloadResult, error) {
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	pl, err := FetchAudioPlaylist(ctx, client, opts.M3U8URL, opts.AdamID)
 	if err != nil {
 		return nil, err
 	}

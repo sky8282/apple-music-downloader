@@ -508,7 +508,7 @@ func (c *Client) FetchKey(ctx context.Context, addrs []string, adamID, skdURI st
 		cacheKey = adamID
 	}
 	if len(addrs) > 0 && strings.Contains(addrs[0], "@") {
-		cacheKey = "compat|" + strings.TrimSpace(addrs[0]) + "|" + adamID + "|" + skdURI
+		cacheKey = "compat|" + adamID + "|" + skdURI
 	}
 
 	if cached, ok := c.getCachedKey(cacheKey); ok {

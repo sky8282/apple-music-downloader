@@ -14,17 +14,25 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/grafov/m3u8"
 	"github.com/olekukonko/tablewriter"
 )
 
-func ExtractMvAudio(c string) (string, error) {
-	MediaUrl, err := url.Parse(c)
-	if err != nil {
-		return "", err
+var (
+	masterM3U8Mu    sync.RWMutex
+	masterM3U8Cache = make(map[string]string)
+)
+
+func fetchMasterM3U8(rawURL string) (string, error) {
+	masterM3U8Mu.RLock()
+	cached, ok := masterM3U8Cache[rawURL]
+	masterM3U8Mu.RUnlock()
+	if ok {
+		return cached, nil
 	}
-	resp, err := http.Get(c)
+	resp, err := core.NewMediaHTTPClient().Get(rawURL)
 	if err != nil {
 		return "", err
 	}
@@ -36,7 +44,25 @@ func ExtractMvAudio(c string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	audioString := string(body)
+	content := string(body)
+	masterM3U8Mu.Lock()
+	if len(masterM3U8Cache) > 2000 {
+		masterM3U8Cache = make(map[string]string)
+	}
+	masterM3U8Cache[rawURL] = content
+	masterM3U8Mu.Unlock()
+	return content, nil
+}
+
+func ExtractMvAudio(c string) (string, error) {
+	MediaUrl, err := url.Parse(c)
+	if err != nil {
+		return "", err
+	}
+	audioString, err := fetchMasterM3U8(c)
+	if err != nil {
+		return "", err
+	}
 	from, listType, err := m3u8.DecodeFrom(strings.NewReader(audioString), true)
 	if err != nil || listType != m3u8.MASTER {
 		return "", errors.New("m3u8 not of media type")
@@ -133,19 +159,10 @@ func ExtractMedia(b string, more_mode bool) (string, string, string, error) {
 	if err != nil {
 		return "", "", "", err
 	}
-	resp, err := http.Get(b)
+	masterString, err := fetchMasterM3U8(b)
 	if err != nil {
 		return "", "", "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", "", "", errors.New(resp.Status)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", "", "", err
-	}
-	masterString := string(body)
 	from, listType, err := m3u8.DecodeFrom(strings.NewReader(masterString), true)
 	if err != nil || listType != m3u8.MASTER {
 		return "", "", "", errors.New("m3u8 not of master type")
@@ -308,19 +325,10 @@ func ExtractVideo(c string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.Get(c)
+	videoString, err := fetchMasterM3U8(c)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", errors.New(resp.Status)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	videoString := string(body)
 
 	from, listType, err := m3u8.DecodeFrom(strings.NewReader(videoString), true)
 	if err != nil || listType != m3u8.MASTER {

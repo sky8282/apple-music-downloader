@@ -193,6 +193,7 @@ func LoadConfig(configPath string) error {
 	fmt.Printf("%s : %s\n", green("ALAC 转 FLAC"), red(Config.AlacToFlac))
 
 	WrapperClient = wrapper.NewClient(Config.DeviceID, Config.RinhaPython, Config.RinhaWorkerScript)
+	go WrapperClient.Warmup(context.Background())
 
 	useAutoDetect := true
 	if Config.MaxPathLength > 0 {
