@@ -223,7 +223,7 @@ func alacLg3a(x uint32) uint32 {
 	return 31 - alacLead32(x+3)
 }
 
-func alacDynDecomp(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, out []int32) error {
+func alacDynDecomp(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, out []int32, hitFFmpegBug *bool) error {
 	numSamples := len(out)
 	var zmode uint32
 	c := 0
@@ -245,7 +245,11 @@ func alacDynDecomp(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, out []in
 		out[c] = del
 		c++
 
-		if ndecode > alacMaxMeanClamp {
+		if zmode != 0 && n == alacMaxMeanClamp && c < numSamples && hitFFmpegBug != nil {
+			*hitFFmpegBug = true
+		}
+
+		if n > alacMaxMeanClamp {
 			mb = alacMeanClampVal
 		} else {
 			mb = pb*ndecode + mb - ((pb * mb) >> alacQBShift)
@@ -369,14 +373,20 @@ func alacToFlacChannelMap(channels int) []int {
 }
 
 func (d *AlacDecoder) DecodePacket(packet []byte, dst []int32) (int, error) {
-	return d.decodePacket(packet, dst, false)
+	return d.decodePacket(packet, dst, false, nil)
 }
 
 func (d *AlacDecoder) DecodePacketStrict(packet []byte, dst []int32) (int, error) {
-	return d.decodePacket(packet, dst, true)
+	return d.decodePacket(packet, dst, true, nil)
 }
 
-func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool) (int, error) {
+func (d *AlacDecoder) DecodePacketInspect(packet []byte) (int, bool, error) {
+	var hitFFmpegBug bool
+	n, err := d.decodePacket(packet, nil, true, &hitFFmpegBug)
+	return n, hitFFmpegBug, err
+}
+
+func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool, hitFFmpegBug *bool) (int, error) {
 	if len(packet) == 0 {
 		return 0, errors.New("空 ALAC 帧")
 	}
@@ -470,7 +480,7 @@ func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool) (int
 				pred := d.predBuf[:numSamples]
 				mixU := d.mixBufU[:numSamples]
 
-				if err := alacDynDecomp(r, pbLocal, uint32(d.MB), uint32(d.KB), chanBits, pred); err != nil {
+				if err := alacDynDecomp(r, pbLocal, uint32(d.MB), uint32(d.KB), chanBits, pred, hitFFmpegBug); err != nil {
 					return 0, err
 				}
 				if modeU == 0 {
@@ -546,7 +556,7 @@ func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool) (int
 					return 0, errors.New("ALAC CPE 预测参数截断")
 				}
 				mixBits := r.read(8)
-				mixRes := int32(int8(r.read(8)))
+				mixRes := int32(r.read(8))
 
 				modeU := r.read(4)
 				denShiftU := r.read(4)
@@ -591,7 +601,7 @@ func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool) (int
 				mixV := d.mixBufV[:numSamples]
 
 				pbU := (uint32(d.PB) * pbFactorU) >> 2
-				if err := alacDynDecomp(r, pbU, uint32(d.MB), uint32(d.KB), chanBits, pred); err != nil {
+				if err := alacDynDecomp(r, pbU, uint32(d.MB), uint32(d.KB), chanBits, pred, hitFFmpegBug); err != nil {
 					return 0, err
 				}
 				if modeU == 0 {
@@ -602,7 +612,7 @@ func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool) (int
 				}
 
 				pbV := (uint32(d.PB) * pbFactorV) >> 2
-				if err := alacDynDecomp(r, pbV, uint32(d.MB), uint32(d.KB), chanBits, pred); err != nil {
+				if err := alacDynDecomp(r, pbV, uint32(d.MB), uint32(d.KB), chanBits, pred, hitFFmpegBug); err != nil {
 					return 0, err
 				}
 				if modeV == 0 {
@@ -690,6 +700,9 @@ func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool) (int
 	if chIdx != d.Channels || outSamples <= 0 {
 		return 0, fmt.Errorf("ALAC 解码声道不完整: got %d want %d", chIdx, d.Channels)
 	}
+	if dst == nil {
+		return outSamples, nil
+	}
 	need := outSamples * d.Channels
 	if len(dst) < need {
 		return 0, errors.New("ALAC 输出缓冲区不足")
@@ -739,7 +752,7 @@ func alacDynDecompTolerant(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, 
 		out[c] = del
 		c++
 
-		if ndecode > alacMaxMeanClamp {
+		if n > alacMaxMeanClamp {
 			mb = alacMeanClampVal
 		} else {
 			mb = pb*ndecode + mb - ((pb * mb) >> alacQBShift)
@@ -945,7 +958,7 @@ func (d *AlacDecoder) DecodePacketTolerant(packet []byte, expectedSamples int) i
 					break
 				}
 				mixBits := r.read(8)
-				mixRes := int32(int8(r.read(8)))
+				mixRes := int32(r.read(8))
 
 				modeU := r.read(4)
 				denShiftU := r.read(4)
