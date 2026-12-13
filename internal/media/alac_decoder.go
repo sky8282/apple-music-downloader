@@ -229,6 +229,9 @@ func alacDynDecomp(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, out []in
 	c := 0
 
 	for c < numSamples {
+		if r.bitPos >= r.maxBit {
+			return errors.New("ALAC 比特流截断")
+		}
 		m := mb >> alacQBShift
 		k := alacLg3a(m)
 		if k > kb {
@@ -366,6 +369,14 @@ func alacToFlacChannelMap(channels int) []int {
 }
 
 func (d *AlacDecoder) DecodePacket(packet []byte, dst []int32) (int, error) {
+	return d.decodePacket(packet, dst, false)
+}
+
+func (d *AlacDecoder) DecodePacketStrict(packet []byte, dst []int32) (int, error) {
+	return d.decodePacket(packet, dst, true)
+}
+
+func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool) (int, error) {
 	if len(packet) == 0 {
 		return 0, errors.New("空 ALAC 帧")
 	}
@@ -380,6 +391,9 @@ func (d *AlacDecoder) DecodePacket(packet []byte, dst []int32) (int, error) {
 		}
 		tag := r.read(3)
 		if tag == alacTagEND {
+			if strict && r.bitsLeft() > 8 {
+				return 0, errors.New("ALAC 帧尾部存在多余数据")
+			}
 			break
 		}
 
@@ -698,4 +712,489 @@ func (d *AlacDecoder) DecodePacket(packet []byte, dst []int32) (int, error) {
 		}
 	}
 	return outSamples, nil
+}
+
+func alacDynDecompTolerant(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, out []int32) bool {
+	numSamples := len(out)
+	var zmode uint32
+	c := 0
+
+	for c < numSamples {
+		if r.bitPos >= r.maxBit {
+			for j := c; j < numSamples; j++ {
+				out[j] = 0
+			}
+			return false
+		}
+		m := mb >> alacQBShift
+		k := alacLg3a(m)
+		if k > kb {
+			k = kb
+		}
+		mEff := (uint32(1) << k) - 1
+		n := r.dynGet(mEff, k, bitSize)
+
+		ndecode := n + zmode
+		del := int32(ndecode>>1) ^ -int32(ndecode&1)
+		out[c] = del
+		c++
+
+		if ndecode > alacMaxMeanClamp {
+			mb = alacMeanClampVal
+		} else {
+			mb = pb*ndecode + mb - ((pb * mb) >> alacQBShift)
+		}
+		zmode = 0
+
+		if ((mb << alacMMulShift) < alacQB) && c < numSamples {
+			zmode = 1
+			kz := alacLead32(mb) - alacBitOff + ((mb + alacMOff) >> alacMDenShift)
+			if kz > kb {
+				kz = kb
+			}
+			mz := ((uint32(1) << kz) - 1) & 0xffff
+			run := int(r.dynGet(mz, kz, 16))
+			if run > numSamples-c {
+				for j := c; j < numSamples; j++ {
+					out[j] = 0
+				}
+				return false
+			}
+			for j := 0; j < run; j++ {
+				out[c] = 0
+				c++
+			}
+			if run >= 65535 {
+				zmode = 0
+			}
+			mb = 0
+		}
+	}
+	return r.bitPos <= r.maxBit
+}
+
+func (d *AlacDecoder) DecodePacketTolerant(packet []byte, expectedSamples int) int {
+	if expectedSamples <= 0 || expectedSamples > int(d.FrameLength) {
+		expectedSamples = int(d.FrameLength)
+	}
+	for c := 0; c < d.Channels; c++ {
+		buf := d.channelBuf[c][:expectedSamples]
+		for i := range buf {
+			buf[i] = 0
+		}
+	}
+	if len(packet) == 0 {
+		return expectedSamples
+	}
+
+	r := newAlacBitReader(packet)
+	chIdx := 0
+	outSamples := -1
+	bd := uint32(d.BitDepth)
+
+	for chIdx < d.Channels {
+		if r.bitsLeft() < 3 {
+			break
+		}
+		tag := r.read(3)
+		if tag == alacTagEND {
+			break
+		}
+
+		switch tag {
+		case alacTagSCE, alacTagLFE:
+			if r.bitsLeft() < 20 {
+				chIdx = d.Channels
+				break
+			}
+			_ = r.read(4)
+			if r.read(12) != 0 {
+				chIdx = d.Channels
+				break
+			}
+			partial := r.read(1)
+			bytesShifted := r.read(2)
+			escape := r.read(1)
+			if bytesShifted == 3 || bytesShifted*8 >= bd {
+				chIdx = d.Channels
+				break
+			}
+			shift := bytesShifted * 8
+			numSamples := int(d.FrameLength)
+			if partial != 0 {
+				if r.bitsLeft() < 32 {
+					chIdx = d.Channels
+					break
+				}
+				numSamples = int(r.read(32))
+			}
+			if numSamples <= 0 || numSamples > int(d.FrameLength) {
+				chIdx = d.Channels
+				break
+			}
+			if outSamples < 0 {
+				outSamples = numSamples
+			} else if outSamples != numSamples {
+				chIdx = d.Channels
+				break
+			}
+
+			chOut := d.channelBuf[chIdx][:numSamples]
+			if escape == 0 {
+				if r.bitsLeft() < 32 {
+					chIdx = d.Channels
+					break
+				}
+				_ = r.read(8)
+				_ = r.read(8)
+				modeU := r.read(4)
+				denShiftU := r.read(4)
+				pbFactorU := r.read(3)
+				numU := int(r.read(5))
+				var coefsU [32]int16
+				if r.bitsLeft() < numU*16 {
+					chIdx = d.Channels
+					break
+				}
+				for i := 0; i < numU; i++ {
+					coefsU[i] = int16(r.read(16))
+				}
+				if bytesShifted != 0 {
+					if r.bitsLeft() < numSamples*int(shift) {
+						chIdx = d.Channels
+						break
+					}
+					for i := 0; i < numSamples; i++ {
+						d.shiftBufU[i] = uint16(r.read(int(shift)))
+					}
+				}
+				chanBits := bd - shift
+				pbLocal := (uint32(d.PB) * pbFactorU) >> 2
+				pred := d.predBuf[:numSamples]
+				mixU := d.mixBufU[:numSamples]
+				_ = alacDynDecompTolerant(r, pbLocal, uint32(d.MB), uint32(d.KB), chanBits, pred)
+				if modeU == 0 {
+					alacUnpcBlock(pred, mixU, coefsU[:numU], numU, chanBits, denShiftU)
+				} else {
+					alacUnpcBlock(pred, pred, nil, 31, chanBits, 0)
+					alacUnpcBlock(pred, mixU, coefsU[:numU], numU, chanBits, denShiftU)
+				}
+				if bytesShifted != 0 {
+					for i := 0; i < numSamples; i++ {
+						v := int32((uint32(mixU[i]) << shift) | uint32(d.shiftBufU[i]))
+						chOut[i] = alacSignExtend32(v, bd)
+					}
+				} else {
+					for i := 0; i < numSamples; i++ {
+						chOut[i] = alacSignExtend32(mixU[i], bd)
+					}
+				}
+			} else {
+				for i := 0; i < numSamples; i++ {
+					if r.bitsLeft() < int(bd) {
+						chOut[i] = 0
+						continue
+					}
+					chOut[i] = alacSignExtend32(int32(r.read(int(bd))), bd)
+				}
+			}
+			chIdx++
+
+		case alacTagCPE:
+			if chIdx+1 >= d.Channels || r.bitsLeft() < 20 {
+				chIdx = d.Channels
+				break
+			}
+			_ = r.read(4)
+			if r.read(12) != 0 {
+				chIdx = d.Channels
+				break
+			}
+			partial := r.read(1)
+			bytesShifted := r.read(2)
+			escape := r.read(1)
+			if bytesShifted == 3 || bytesShifted*8 >= bd {
+				chIdx = d.Channels
+				break
+			}
+			shift := bytesShifted * 8
+			numSamples := int(d.FrameLength)
+			if partial != 0 {
+				if r.bitsLeft() < 32 {
+					chIdx = d.Channels
+					break
+				}
+				numSamples = int(r.read(32))
+			}
+			if numSamples <= 0 || numSamples > int(d.FrameLength) {
+				chIdx = d.Channels
+				break
+			}
+			if outSamples < 0 {
+				outSamples = numSamples
+			} else if outSamples != numSamples {
+				chIdx = d.Channels
+				break
+			}
+
+			chL := d.channelBuf[chIdx][:numSamples]
+			chR := d.channelBuf[chIdx+1][:numSamples]
+			if escape == 0 {
+				if r.bitsLeft() < 32 {
+					chIdx = d.Channels
+					break
+				}
+				mixBits := r.read(8)
+				mixRes := int32(int8(r.read(8)))
+
+				modeU := r.read(4)
+				denShiftU := r.read(4)
+				pbFactorU := r.read(3)
+				numU := int(r.read(5))
+				var coefsU [32]int16
+				if r.bitsLeft() < numU*16+16 {
+					chIdx = d.Channels
+					break
+				}
+				for i := 0; i < numU; i++ {
+					coefsU[i] = int16(r.read(16))
+				}
+
+				modeV := r.read(4)
+				denShiftV := r.read(4)
+				pbFactorV := r.read(3)
+				numV := int(r.read(5))
+				var coefsV [32]int16
+				if r.bitsLeft() < numV*16 {
+					chIdx = d.Channels
+					break
+				}
+				for i := 0; i < numV; i++ {
+					coefsV[i] = int16(r.read(16))
+				}
+
+				if bytesShifted != 0 {
+					if r.bitsLeft() < numSamples*2*int(shift) {
+						chIdx = d.Channels
+						break
+					}
+					for i := 0; i < numSamples; i++ {
+						d.shiftBufU[i] = uint16(r.read(int(shift)))
+						d.shiftBufV[i] = uint16(r.read(int(shift)))
+					}
+				}
+
+				chanBits := bd - shift + 1
+				if chanBits > 32 {
+					chanBits = 32
+				}
+				pred := d.predBuf[:numSamples]
+				mixU := d.mixBufU[:numSamples]
+				mixV := d.mixBufV[:numSamples]
+
+				pbU := (uint32(d.PB) * pbFactorU) >> 2
+				okU := alacDynDecompTolerant(r, pbU, uint32(d.MB), uint32(d.KB), chanBits, pred)
+				if modeU == 0 {
+					alacUnpcBlock(pred, mixU, coefsU[:numU], numU, chanBits, denShiftU)
+				} else {
+					alacUnpcBlock(pred, pred, nil, 31, chanBits, 0)
+					alacUnpcBlock(pred, mixU, coefsU[:numU], numU, chanBits, denShiftU)
+				}
+
+				if okU {
+					pbV := (uint32(d.PB) * pbFactorV) >> 2
+					_ = alacDynDecompTolerant(r, pbV, uint32(d.MB), uint32(d.KB), chanBits, pred)
+					if modeV == 0 {
+						alacUnpcBlock(pred, mixV, coefsV[:numV], numV, chanBits, denShiftV)
+					} else {
+						alacUnpcBlock(pred, pred, nil, 31, chanBits, 0)
+						alacUnpcBlock(pred, mixV, coefsV[:numV], numV, chanBits, denShiftV)
+					}
+				} else {
+					for i := 0; i < numSamples; i++ {
+						mixV[i] = 0
+					}
+				}
+
+				if mixRes != 0 {
+					for i := 0; i < numSamples; i++ {
+						u := mixU[i]
+						v := mixV[i]
+						l := u + v - ((mixRes * v) >> mixBits)
+						rr := l - v
+						if bytesShifted != 0 {
+							l = int32((uint32(l) << shift) | uint32(d.shiftBufU[i]))
+							rr = int32((uint32(rr) << shift) | uint32(d.shiftBufV[i]))
+						}
+						chL[i] = alacSignExtend32(l, bd)
+						chR[i] = alacSignExtend32(rr, bd)
+					}
+				} else {
+					for i := 0; i < numSamples; i++ {
+						l := mixU[i]
+						rr := mixV[i]
+						if bytesShifted != 0 {
+							l = int32((uint32(l) << shift) | uint32(d.shiftBufU[i]))
+							rr = int32((uint32(rr) << shift) | uint32(d.shiftBufV[i]))
+						}
+						chL[i] = alacSignExtend32(l, bd)
+						chR[i] = alacSignExtend32(rr, bd)
+					}
+				}
+			} else {
+				for i := 0; i < numSamples; i++ {
+					if r.bitsLeft() < 2*int(bd) {
+						chL[i] = 0
+						chR[i] = 0
+						continue
+					}
+					chL[i] = alacSignExtend32(int32(r.read(int(bd))), bd)
+					chR[i] = alacSignExtend32(int32(r.read(int(bd))), bd)
+				}
+			}
+			chIdx += 2
+
+		case alacTagDSE:
+			if r.bitsLeft() < 13 {
+				chIdx = d.Channels
+				break
+			}
+			_ = r.read(4)
+			align := r.read(1)
+			cnt := int(r.read(8))
+			if cnt == 255 {
+				if r.bitsLeft() < 8 {
+					chIdx = d.Channels
+					break
+				}
+				cnt += int(r.read(8))
+			}
+			if align != 0 {
+				r.alignByte()
+			}
+			if r.bitsLeft() < cnt*8 {
+				chIdx = d.Channels
+				break
+			}
+			r.advance(cnt * 8)
+
+		case alacTagFIL:
+			if r.bitsLeft() < 4 {
+				chIdx = d.Channels
+				break
+			}
+			cnt := int(r.read(4))
+			if cnt == 15 {
+				if r.bitsLeft() < 8 {
+					chIdx = d.Channels
+					break
+				}
+				cnt += int(r.read(8)) - 1
+			}
+			if r.bitsLeft() < cnt*8 {
+				chIdx = d.Channels
+				break
+			}
+			r.advance(cnt * 8)
+
+		default:
+			chIdx = d.Channels
+		}
+	}
+
+	if outSamples <= 0 {
+		return expectedSamples
+	}
+	return outSamples
+}
+
+type alacBitWriter struct {
+	buf    []byte
+	cur    byte
+	bitCnt int
+}
+
+func (w *alacBitWriter) write(val uint32, n int) {
+	for i := n - 1; i >= 0; i-- {
+		w.cur = (w.cur << 1) | byte((val>>uint(i))&1)
+		w.bitCnt++
+		if w.bitCnt == 8 {
+			w.buf = append(w.buf, w.cur)
+			w.cur = 0
+			w.bitCnt = 0
+		}
+	}
+}
+
+func (w *alacBitWriter) finish() []byte {
+	if w.bitCnt > 0 {
+		w.cur <<= uint(8 - w.bitCnt)
+		w.buf = append(w.buf, w.cur)
+		w.cur = 0
+		w.bitCnt = 0
+	}
+	return w.buf
+}
+
+var alacChannelElemTags = [9][]uint32{
+	nil,
+	{alacTagSCE},
+	{alacTagCPE},
+	{alacTagSCE, alacTagCPE},
+	{alacTagSCE, alacTagCPE, alacTagSCE},
+	{alacTagSCE, alacTagCPE, alacTagCPE},
+	{alacTagSCE, alacTagCPE, alacTagCPE, alacTagLFE},
+	{alacTagSCE, alacTagCPE, alacTagCPE, alacTagSCE, alacTagLFE},
+	{alacTagSCE, alacTagCPE, alacTagCPE, alacTagCPE, alacTagLFE},
+}
+
+func EncodeAlacEscapePacket(cfg *AlacConfig, channels [][]int32, numSamples int) []byte {
+	if cfg == nil || cfg.Channels < 1 || cfg.Channels > 8 || numSamples <= 0 || numSamples > int(cfg.MaxBlock) {
+		return nil
+	}
+	if len(channels) < cfg.Channels {
+		return nil
+	}
+	elems := alacChannelElemTags[cfg.Channels]
+	bd := int(cfg.BitDepth)
+	partial := uint32(0)
+	if uint32(numSamples) != cfg.MaxBlock {
+		partial = 1
+	}
+
+	estBits := len(elems)*(23+int(partial)*32) + numSamples*cfg.Channels*bd + 3
+	w := alacBitWriter{buf: make([]byte, 0, (estBits+7)/8)}
+	var instCount [8]uint32
+	chIdx := 0
+
+	for _, tag := range elems {
+		inst := instCount[tag]
+		instCount[tag]++
+		w.write(tag, 3)
+		w.write(inst, 4)
+		w.write(0, 12)
+		w.write(partial, 1)
+		w.write(0, 2)
+		w.write(1, 1)
+		if partial != 0 {
+			w.write(uint32(numSamples), 32)
+		}
+		if tag == alacTagCPE {
+			chL := channels[chIdx]
+			chR := channels[chIdx+1]
+			for i := 0; i < numSamples; i++ {
+				w.write(uint32(chL[i]), bd)
+				w.write(uint32(chR[i]), bd)
+			}
+			chIdx += 2
+		} else {
+			ch := channels[chIdx]
+			for i := 0; i < numSamples; i++ {
+				w.write(uint32(ch[i]), bd)
+			}
+			chIdx++
+		}
+	}
+	w.write(alacTagEND, 3)
+	return w.finish()
 }

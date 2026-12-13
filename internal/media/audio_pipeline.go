@@ -3,6 +3,7 @@ package media
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -583,10 +584,11 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	bw := bufio.NewWriterSize(outFile, bufKB*1024)
 
 	var (
-		flacEnc      *FlacStreamEncoder
-		totalDelta   int64
-		stsdMerged   bool
-		bytesWritten int64
+		flacEnc         *FlacStreamEncoder
+		totalDelta      int64
+		stsdMerged      bool
+		bytesWritten    int64
+		alacMaxFrameOff int64 = -1
 	)
 
 	if isFlacMode {
@@ -603,6 +605,9 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		patchedInit, delta, merged := InjectMP4Tags(initRaw, opts.Metadata, opts.CoverBytes, 0)
 		totalDelta = delta
 		stsdMerged = merged
+		if hasAlac {
+			alacMaxFrameOff = FindAlacMaxFrameBytesOffset(patchedInit)
+		}
 		if _, err := bw.Write(patchedInit); err != nil {
 			return nil, err
 		}
@@ -633,14 +638,20 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	pipeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	type processedPiece struct {
+		data          []byte
+		delta         int64
+		maxRepairedSz uint32
+	}
+
 	var (
-		winMu       sync.Mutex
-		winCond     = sync.NewCond(&winMu)
-		readyMap    = make(map[int][]byte)
-		nextFetch   = 1
-		nextWrite   = 1
-		firstErr    error
-		firstErrMu  sync.Mutex
+		winMu      sync.Mutex
+		winCond    = sync.NewCond(&winMu)
+		readyMap   = make(map[int]processedPiece)
+		nextFetch  = 1
+		nextWrite  = 1
+		firstErr   error
+		firstErrMu sync.Mutex
 	)
 	setErr := func(e error) {
 		if e == nil {
@@ -660,6 +671,14 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		workerWg.Add(1)
 		go func() {
 			defer workerWg.Done()
+			var alacDec *AlacDecoder
+			var alacPCM []int32
+			if !isFlacMode && hasAlac {
+				if d, err := NewAlacDecoder(alacCfg.MagicCookie); err == nil {
+					alacDec = d
+					alacPCM = make([]int32, int(d.FrameLength)*d.Channels)
+				}
+			}
 			for {
 				winMu.Lock()
 				if pipeCtx.Err() != nil || nextFetch >= len(pieces) {
@@ -704,16 +723,20 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 
 				var decErr error
 				if lite != nil {
-					decErr = DecryptLiteFragmentInPlace(raw, lite, fragDelta, fragForceSDI)
+					decErr = DecryptLiteFragmentInPlace(raw, lite, fragDelta, fragForceSDI, protInfo)
 				} else {
-					decErr = DecryptFragmentInPlace(raw, k, iv, cBlocks, sBlocks, fragDelta, fragForceSDI)
+					decErr = DecryptFragmentInPlace(raw, k, iv, cBlocks, sBlocks, fragDelta, fragForceSDI, protInfo)
 				}
 				if decErr != nil {
 					setErr(fmt.Errorf("解密分片 %d 失败: %w", idx, decErr))
 					return
 				}
+				var fragExtraDelta int64
+				var maxRepairedSz uint32
 				if !isFlacMode && hasAlac {
-					if n := RepairAlacFragmentInPlace(raw, alacCfg); n > 0 {
+					var n int
+					raw, fragExtraDelta, n, maxRepairedSz = RepairAlacFragment(raw, alacCfg, alacDec, alacPCM)
+					if n > 0 {
 						repairedN.Add(int64(n))
 					}
 				}
@@ -722,17 +745,23 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 				sendProgress("download", false)
 
 				winMu.Lock()
-				readyMap[idx] = raw
+				readyMap[idx] = processedPiece{
+					data:          raw,
+					delta:         fragExtraDelta,
+					maxRepairedSz: maxRepairedSz,
+				}
 				winCond.Broadcast()
 				winMu.Unlock()
 			}
 		}()
 	}
 
+	var extraDelta int64
+	var maxRepairedPkt uint32
 	for nextWrite < len(pieces) {
 		winMu.Lock()
 		for {
-			if buf, ok := readyMap[nextWrite]; ok {
+			if item, ok := readyMap[nextWrite]; ok {
 				delete(readyMap, nextWrite)
 				curIdx := nextWrite
 				nextWrite++
@@ -740,7 +769,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 				winMu.Unlock()
 
 				if isFlacMode {
-					flacBytes, err := flacEnc.TranscodeFragment(buf)
+					flacBytes, err := flacEnc.TranscodeFragment(item.data)
 					if err != nil {
 						setErr(fmt.Errorf("分片 %d 转码 FLAC 失败: %w", curIdx, err))
 						break
@@ -753,11 +782,18 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 						bytesWritten += int64(len(flacBytes))
 					}
 				} else {
-					if _, err := bw.Write(buf); err != nil {
+					if extraDelta != 0 {
+						ShiftFragmentBaseOffsetsInPlace(item.data, extraDelta)
+					}
+					if _, err := bw.Write(item.data); err != nil {
 						setErr(err)
 						break
 					}
-					bytesWritten += int64(len(buf))
+					bytesWritten += int64(len(item.data))
+					extraDelta += item.delta
+					if item.maxRepairedSz > maxRepairedPkt {
+						maxRepairedPkt = item.maxRepairedSz
+					}
 				}
 				break
 			}
@@ -788,6 +824,12 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		finalInfo := flacEnc.FinishStreamInfo()
 		if _, err := outFile.WriteAt(finalInfo[:], 8); err != nil {
 			return nil, fmt.Errorf("回写 FLAC STREAMINFO 失败: %w", err)
+		}
+	} else if hasAlac && alacMaxFrameOff >= 0 && maxRepairedPkt > 0 && alacCfg.MaxFrameBytes > 0 && maxRepairedPkt > alacCfg.MaxFrameBytes {
+		var szBuf [4]byte
+		binary.BigEndian.PutUint32(szBuf[:], maxRepairedPkt)
+		if _, err := outFile.WriteAt(szBuf[:], alacMaxFrameOff); err != nil {
+			return nil, fmt.Errorf("回写 ALAC maxFrameBytes 失败: %w", err)
 		}
 	}
 	if err := outFile.Close(); err != nil {

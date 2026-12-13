@@ -217,7 +217,155 @@ type cbcsTrunData struct {
 	sizes         []uint32
 }
 
-func decryptMoofMdatPair(bytes []byte, moof, mdat boxHdr, block cipher.Block, defaultIV [16]byte, cryptBlocks, skipBlocks uint32) {
+type seigEntry struct {
+	isProtected uint8
+	cryptBlocks uint32
+	skipBlocks  uint32
+	hasIV       bool
+	constantIV  [16]byte
+}
+
+type sbgpRun struct {
+	count uint32
+	index uint32
+}
+
+func parseSgpdSeig(b []byte, dataStart, end int) ([]seigEntry, bool) {
+	if dataStart+8 > end || string(b[dataStart+4:dataStart+8]) != "seig" {
+		return nil, false
+	}
+	ver := b[dataStart]
+	c := dataStart + 8
+	var defaultLen uint32
+	if ver >= 1 {
+		if c+4 > end {
+			return nil, false
+		}
+		defaultLen = readU32(b, c)
+		c += 4
+	}
+	if ver >= 2 {
+		if c+4 > end {
+			return nil, false
+		}
+		c += 4
+	}
+	if c+4 > end {
+		return nil, false
+	}
+	count := int(readU32(b, c))
+	c += 4
+	entries := make([]seigEntry, 0, count)
+	for i := 0; i < count; i++ {
+		var dLen int
+		if ver >= 1 {
+			if defaultLen == 0 {
+				if c+4 > end {
+					break
+				}
+				dLen = int(readU32(b, c))
+				c += 4
+			} else {
+				dLen = int(defaultLen)
+			}
+		} else {
+			if c+20 > end {
+				break
+			}
+			dLen = 20
+			if b[c+2] != 0 && b[c+3] == 0 && c+21 <= end {
+				dLen = 21 + int(b[c+20])
+			}
+		}
+		if dLen < 0 || c+dLen > end {
+			break
+		}
+		var e seigEntry
+		if dLen >= 20 {
+			e.cryptBlocks = uint32((b[c+1] >> 4) & 0x0f)
+			e.skipBlocks = uint32(b[c+1] & 0x0f)
+			e.isProtected = b[c+2]
+			ivSize := b[c+3]
+			if e.isProtected != 0 && ivSize == 0 && dLen >= 21 {
+				cLen := int(b[c+20])
+				if cLen > 0 && 21+cLen <= dLen {
+					n := cLen
+					if n > 16 {
+						n = 16
+					}
+					copy(e.constantIV[:n], b[c+21:c+21+n])
+					e.hasIV = true
+				}
+			}
+		}
+		entries = append(entries, e)
+		c += dLen
+	}
+	return entries, true
+}
+
+func parseSbgpSeig(b []byte, dataStart, end int) ([]sbgpRun, bool) {
+	if dataStart+8 > end || string(b[dataStart+4:dataStart+8]) != "seig" {
+		return nil, false
+	}
+	ver := b[dataStart]
+	c := dataStart + 8
+	if ver == 1 {
+		if c+4 > end {
+			return nil, false
+		}
+		c += 4
+	}
+	if c+4 > end {
+		return nil, false
+	}
+	count := int(readU32(b, c))
+	c += 4
+	runs := make([]sbgpRun, 0, count)
+	for i := 0; i < count && c+8 <= end; i++ {
+		runs = append(runs, sbgpRun{
+			count: readU32(b, c),
+			index: readU32(b, c+4),
+		})
+		c += 8
+	}
+	return runs, true
+}
+
+func resolveSampleSeig(runs []sbgpRun, fragSeig, trackSeig []seigEntry, sampleIdx int) (*seigEntry, bool) {
+	if len(runs) == 0 {
+		return nil, false
+	}
+	var pos uint64
+	target := uint64(sampleIdx)
+	for _, r := range runs {
+		next := pos + uint64(r.count)
+		if target < next {
+			if r.index == 0 {
+				return nil, false
+			}
+			if r.index > 0x10000 {
+				idx := int(r.index - 0x10001)
+				if idx >= 0 && idx < len(fragSeig) {
+					return &fragSeig[idx], true
+				}
+				return nil, false
+			}
+			idx := int(r.index - 1)
+			if idx >= 0 && idx < len(trackSeig) {
+				return &trackSeig[idx], true
+			}
+			if idx >= 0 && idx < len(fragSeig) {
+				return &fragSeig[idx], true
+			}
+			return nil, false
+		}
+		pos = next
+	}
+	return nil, false
+}
+
+func decryptMoofMdatPair(bytes []byte, moof, mdat boxHdr, block cipher.Block, defaultIV [16]byte, cryptBlocks, skipBlocks uint32, prot *InitProtectionInfo) {
 	mdatCursor := mdat.dataStart
 	pos := moof.dataStart
 
@@ -229,8 +377,11 @@ func decryptMoofMdatPair(bytes []byte, moof, mdat boxHdr, block cipher.Block, de
 
 		if child.btype == [4]byte{'t', 'r', 'a', 'f'} {
 			var defaultSampleSize uint32
+			var sdi uint32 = 1
 			var truns []cbcsTrunData
 			var senc *cbcsSencData
+			var sbgpRuns []sbgpRun
+			var fragSeig []seigEntry
 			var encBoxes []int
 
 			tp := child.dataStart
@@ -248,7 +399,8 @@ func decryptMoofMdatPair(bytes []byte, moof, mdat boxHdr, block cipher.Block, de
 						if (flags & 0x000001) != 0 {
 							c += 8
 						}
-						if (flags & 0x000002) != 0 {
+						if (flags&0x000002) != 0 && c+4 <= tb.end {
+							sdi = readU32(bytes, c)
 							c += 4
 						}
 						if (flags & 0x000008) != 0 {
@@ -312,6 +464,30 @@ func decryptMoofMdatPair(bytes []byte, moof, mdat boxHdr, block cipher.Block, de
 					encBoxes = append(encBoxes, tb.start)
 				case [4]byte{'s', 'a', 'i', 'z'}, [4]byte{'s', 'a', 'i', 'o'}:
 					encBoxes = append(encBoxes, tb.start)
+				case [4]byte{'s', 'b', 'g', 'p'}:
+					if tb.dataStart+8 <= tb.end {
+						gt := string(bytes[tb.dataStart+4 : tb.dataStart+8])
+						if gt == "seig" {
+							if runs, ok := parseSbgpSeig(bytes, tb.dataStart, tb.end); ok {
+								sbgpRuns = runs
+							}
+							encBoxes = append(encBoxes, tb.start)
+						} else if gt == "seam" {
+							encBoxes = append(encBoxes, tb.start)
+						}
+					}
+				case [4]byte{'s', 'g', 'p', 'd'}:
+					if tb.dataStart+8 <= tb.end {
+						gt := string(bytes[tb.dataStart+4 : tb.dataStart+8])
+						if gt == "seig" {
+							if entries, ok := parseSgpdSeig(bytes, tb.dataStart, tb.end); ok {
+								fragSeig = entries
+							}
+							encBoxes = append(encBoxes, tb.start)
+						} else if gt == "seam" {
+							encBoxes = append(encBoxes, tb.start)
+						}
+					}
 				case [4]byte{'u', 'u', 'i', 'd'}:
 					if tb.dataStart+16 <= tb.end &&
 						bytes[tb.dataStart] == 0xa2 &&
@@ -325,6 +501,15 @@ func decryptMoofMdatPair(bytes []byte, moof, mdat boxHdr, block cipher.Block, de
 					}
 				}
 				tp = tb.end
+			}
+
+			trafEncrypted := true
+			var trackSeig []seigEntry
+			if prot != nil {
+				trackSeig = prot.TrackSeig
+				if sdi >= 1 && int(sdi) <= len(prot.Entries) && !prot.Entries[sdi-1].Encrypted {
+					trafEncrypted = false
+				}
 			}
 
 			sampleIdx := 0
@@ -343,26 +528,46 @@ func decryptMoofMdatPair(bytes []byte, moof, mdat boxHdr, block cipher.Block, de
 						break
 					}
 
+					sampleEncrypted := trafEncrypted
 					sampleIV := defaultIV
-					if senc != nil && sampleIdx < len(senc.hasIV) && senc.hasIV[sampleIdx] {
-						sampleIV = senc.ivs[sampleIdx]
+					sCrypt, sSkip := cryptBlocks, skipBlocks
+					if se, ok := resolveSampleSeig(sbgpRuns, fragSeig, trackSeig, sampleIdx); ok {
+						if se.isProtected == 0 {
+							sampleEncrypted = false
+						} else {
+							sampleEncrypted = true
+							if se.hasIV {
+								sampleIV = se.constantIV
+							}
+							if se.cryptBlocks > 0 || se.skipBlocks > 0 {
+								sCrypt, sSkip = se.cryptBlocks, se.skipBlocks
+							}
+						}
 					}
 
-					if senc != nil && sampleIdx < len(senc.subRanges) && senc.subRanges[sampleIdx].count > 0 {
-						sr := senc.subRanges[sampleIdx]
-						subPos := cursor
-						sampleEnd := cursor + sz
-						for j := 0; j < sr.count; j++ {
-							sub := senc.subsamples[sr.start+j]
-							subPos += int(sub.clear)
-							encLen := int(sub.enc)
-							if encLen >= 16 && subPos <= sampleEnd && encLen <= sampleEnd-subPos {
-								decryptCBCSRange(bytes[subPos:subPos+encLen], block, sampleIV, cryptBlocks, skipBlocks)
-							}
-							subPos += encLen
+					if sampleEncrypted {
+						if senc != nil && sampleIdx < len(senc.hasIV) && senc.hasIV[sampleIdx] {
+							sampleIV = senc.ivs[sampleIdx]
 						}
-					} else {
-						decryptCBCSRange(bytes[cursor:cursor+sz], block, sampleIV, cryptBlocks, skipBlocks)
+
+						if senc != nil && len(senc.subRanges) > 0 {
+							if sampleIdx < len(senc.subRanges) {
+								sr := senc.subRanges[sampleIdx]
+								subPos := cursor
+								sampleEnd := cursor + sz
+								for j := 0; j < sr.count; j++ {
+									sub := senc.subsamples[sr.start+j]
+									subPos += int(sub.clear)
+									encLen := int(sub.enc)
+									if encLen >= 16 && subPos <= sampleEnd && encLen <= sampleEnd-subPos {
+										decryptCBCSRange(bytes[subPos:subPos+encLen], block, sampleIV, sCrypt, sSkip)
+									}
+									subPos += encLen
+								}
+							}
+						} else {
+							decryptCBCSRange(bytes[cursor:cursor+sz], block, sampleIV, sCrypt, sSkip)
+						}
 					}
 
 					cursor += sz
@@ -437,6 +642,13 @@ func patchInitContainerInPlace(bytes []byte, start, end int) {
 		switch b.btype {
 		case [4]byte{'p', 's', 's', 'h'}:
 			copy(bytes[b.start+4:b.start+8], "free")
+		case [4]byte{'s', 'b', 'g', 'p'}, [4]byte{'s', 'g', 'p', 'd'}:
+			if b.dataStart+8 <= b.end {
+				gt := string(bytes[b.dataStart+4 : b.dataStart+8])
+				if gt == "seig" || gt == "seam" {
+					copy(bytes[b.start+4:b.start+8], "free")
+				}
+			}
 		case [4]byte{'s', 't', 's', 'd'}:
 			if b.dataStart+8 <= b.end {
 				entryCount := int(readU32(bytes, b.dataStart+4))
@@ -502,10 +714,10 @@ func patchMoofTFHD(bytes []byte, moof boxHdr, totalDelta int64, forceSDI bool) {
 							}
 							binary.BigEndian.PutUint64(bytes[pOffset:pOffset+8], newVal)
 						}
-						if (forceSDI || totalDelta != 0) && (flags&0x000002) != 0 && pOffset+12 <= tb.end {
+						if forceSDI && (flags&0x000002) != 0 && pOffset+12 <= tb.end {
 							binary.BigEndian.PutUint32(bytes[pOffset+8:pOffset+12], 1)
 						}
-					} else if (forceSDI || totalDelta != 0) && (flags&0x000002) != 0 && tb.dataStart+12 <= tb.end {
+					} else if forceSDI && (flags&0x000002) != 0 && tb.dataStart+12 <= tb.end {
 						binary.BigEndian.PutUint32(bytes[tb.dataStart+8:tb.dataStart+12], 1)
 					}
 				}
@@ -516,9 +728,32 @@ func patchMoofTFHD(bytes []byte, moof boxHdr, totalDelta int64, forceSDI bool) {
 	}
 }
 
-func DecryptFragmentInPlace(bytes, key, iv []byte, cryptBlocks, skipBlocks uint32, totalDelta int64, forceSDI bool) error {
+func ShiftFragmentBaseOffsetsInPlace(bytes []byte, delta int64) {
+	if delta == 0 || len(bytes) < 8 {
+		return
+	}
+	pos := 0
+	for pos+8 <= len(bytes) {
+		b, ok := readBoxHeader(bytes, pos, len(bytes))
+		if !ok {
+			break
+		}
+		if b.btype == [4]byte{'m', 'o', 'o', 'f'} {
+			patchMoofTFHD(bytes, b, delta, false)
+		} else if b.btype == [4]byte{'s', 'i', 'd', 'x'} {
+			copy(bytes[b.start+4:b.start+8], "free")
+		}
+		pos = b.end
+	}
+}
+
+func DecryptFragmentInPlace(bytes, key, iv []byte, cryptBlocks, skipBlocks uint32, totalDelta int64, forceSDI bool, prot ...InitProtectionInfo) error {
 	if len(bytes) < 8 {
 		return nil
+	}
+	var protInfo *InitProtectionInfo
+	if len(prot) > 0 {
+		protInfo = &prot[0]
 	}
 	hasKey := len(key) == 16
 	var block cipher.Block
@@ -545,20 +780,36 @@ func DecryptFragmentInPlace(bytes, key, iv []byte, cryptBlocks, skipBlocks uint3
 		}
 		switch b.btype {
 		case [4]byte{'m', 'o', 'o', 'f'}:
-			patchMoofTFHD(bytes, b, totalDelta, forceSDI)
-			if hasKey {
-				pendingMoof = b
-				hasPendingMoof = true
+			if hasPendingMoof {
+				patchMoofTFHD(bytes, pendingMoof, totalDelta, forceSDI)
 			}
+			pendingMoof = b
+			hasPendingMoof = true
 		case [4]byte{'m', 'd', 'a', 't'}:
-			if hasKey && hasPendingMoof {
-				decryptMoofMdatPair(bytes, pendingMoof, b, block, defaultIV, cryptBlocks, skipBlocks)
+			if hasPendingMoof {
+				if hasKey {
+					decryptMoofMdatPair(bytes, pendingMoof, b, block, defaultIV, cryptBlocks, skipBlocks, protInfo)
+				}
+				patchMoofTFHD(bytes, pendingMoof, totalDelta, forceSDI)
 				hasPendingMoof = false
 			}
 		}
 		pos = b.end
 	}
+	if hasPendingMoof {
+		patchMoofTFHD(bytes, pendingMoof, totalDelta, forceSDI)
+	}
 	return nil
+}
+
+type EntryProtection struct {
+	Encrypted   bool
+	Scheme      string
+	CryptBlocks uint32
+	SkipBlocks  uint32
+	IsProtected uint8
+	IVSize      uint8
+	ConstantIV  []byte
 }
 
 type InitProtectionInfo struct {
@@ -568,6 +819,8 @@ type InitProtectionInfo struct {
 	IsProtected uint8
 	IVSize      uint8
 	ConstantIV  []byte
+	Entries     []EntryProtection
+	TrackSeig   []seigEntry
 }
 
 func ExtractInitProtectionInfo(initBytes []byte) (InitProtectionInfo, bool) {
@@ -577,7 +830,7 @@ func ExtractInitProtectionInfo(initBytes []byte) (InitProtectionInfo, bool) {
 	var walk func(start, end int)
 	walk = func(start, end int) {
 		pos := start
-		for pos+8 <= end && !found {
+		for pos+8 <= end {
 			b, ok := readBoxHeader(initBytes, pos, end)
 			if !ok {
 				break
@@ -589,11 +842,15 @@ func ExtractInitProtectionInfo(initBytes []byte) (InitProtectionInfo, bool) {
 				[4]byte{'m', 'i', 'n', 'f'},
 				[4]byte{'s', 't', 'b', 'l'}:
 				walk(b.dataStart, b.end)
+			case [4]byte{'s', 'g', 'p', 'd'}:
+				if entries, ok := parseSgpdSeig(initBytes, b.dataStart, b.end); ok {
+					res.TrackSeig = entries
+				}
 			case [4]byte{'s', 't', 's', 'd'}:
 				if b.dataStart+8 <= b.end {
 					entryCount := int(readU32(initBytes, b.dataStart+4))
 					ep := b.dataStart + 8
-					for i := 0; i < entryCount && ep+8 <= b.end && !found; i++ {
+					for i := 0; i < entryCount && ep+8 <= b.end; i++ {
 						eb, ok := readBoxHeader(initBytes, ep, b.end)
 						if !ok {
 							break
@@ -610,18 +867,41 @@ func ExtractInitProtectionInfo(initBytes []byte) (InitProtectionInfo, bool) {
 									childOff = 64
 								}
 							}
+							var info InitProtectionInfo
+							hasSinf := false
 							sp := eb.dataStart + childOff
-							for sp+8 <= eb.end && !found {
+							for sp+8 <= eb.end {
 								sb, ok := readBoxHeader(initBytes, sp, eb.end)
 								if !ok {
 									break
 								}
 								if sb.btype == [4]byte{'s', 'i', 'n', 'f'} {
-									res = parseSinfBox(initBytes, sb)
-									found = true
+									info = parseSinfBox(initBytes, sb)
+									hasSinf = true
+									break
 								}
 								sp = sb.end
 							}
+							res.Entries = append(res.Entries, EntryProtection{
+								Encrypted:   true,
+								Scheme:      info.Scheme,
+								CryptBlocks: info.CryptBlocks,
+								SkipBlocks:  info.SkipBlocks,
+								IsProtected: info.IsProtected,
+								IVSize:      info.IVSize,
+								ConstantIV:  info.ConstantIV,
+							})
+							if hasSinf && !found {
+								res.Scheme = info.Scheme
+								res.CryptBlocks = info.CryptBlocks
+								res.SkipBlocks = info.SkipBlocks
+								res.IsProtected = info.IsProtected
+								res.IVSize = info.IVSize
+								res.ConstantIV = info.ConstantIV
+								found = true
+							}
+						} else {
+							res.Entries = append(res.Entries, EntryProtection{Encrypted: false})
 						}
 						ep = eb.end
 					}
