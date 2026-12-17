@@ -598,13 +598,15 @@ type StationRespData struct {
 		StationProviderName string          `json:"stationProviderName"`
 		ArtistName          string          `json:"artistName"`
 		ShowName            string          `json:"showName"`
-		AudioLocale         string          `json:"audioLocale"`
-		Copyright           string          `json:"copyright"`
-		MediaKind           string          `json:"mediaKind"`
-		EditorialNotes      *EditorialNotes `json:"editorialNotes"`
-		PlayParams          struct {
+		AudioLocale           string          `json:"audioLocale"`
+		Copyright             string          `json:"copyright"`
+		MediaKind             string          `json:"mediaKind"`
+		StreamingRadioSubType string          `json:"streamingRadioSubType"`
+		EditorialNotes        *EditorialNotes `json:"editorialNotes"`
+		PlayParams            struct {
 			ID          string `json:"id"`
 			Kind        string `json:"kind"`
+			Format      string `json:"format"`
 			StationHash string `json:"stationHash"`
 		} `json:"playParams"`
 	} `json:"attributes"`
