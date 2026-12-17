@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -567,9 +568,12 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		return nil, err
 	}
 	success := false
+	outFileClosed := false
 	defer func() {
 		if !success {
-			_ = outFile.Close()
+			if !outFileClosed {
+				_ = outFile.Close()
+			}
 			_ = os.Remove(opts.OutputPath)
 		}
 	}()
@@ -589,6 +593,11 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		stsdMerged      bool
 		bytesWritten    int64
 		alacMaxFrameOff int64 = -1
+
+		enableFmp4Index bool
+		initInfo        MP4InitIndexInfo
+		sidxSlotOffset  int64
+		sidxReserveSize int
 	)
 
 	if isFlacMode {
@@ -608,10 +617,23 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		if hasAlac {
 			alacMaxFrameOff = FindAlacMaxFrameBytesOffset(patchedInit)
 		}
+		initInfo = ExtractInitIndexInfo(patchedInit)
+		enableFmp4Index = initInfo.HasMvex && len(pl.Segments) > 0
+
 		if _, err := bw.Write(patchedInit); err != nil {
 			return nil, err
 		}
 		bytesWritten += int64(len(patchedInit))
+
+		if enableFmp4Index {
+			sidxSlotOffset = bytesWritten
+			sidxReserveSize = 40 + 12*len(pl.Segments)
+			if _, err := bw.Write(BuildFreeBox(sidxReserveSize)); err != nil {
+				return nil, err
+			}
+			bytesWritten += int64(sidxReserveSize)
+			totalDelta += int64(sidxReserveSize)
+		}
 	}
 	doneBytes.Add(int64(len(initRaw)))
 	sendProgress("download", false)
@@ -756,8 +778,19 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		}()
 	}
 
-	var extraDelta int64
-	var maxRepairedPkt uint32
+	var (
+		extraDelta        int64
+		maxRepairedPkt    uint32
+		frags             = make([]FragmentIndexEntry, 0, len(pl.Segments))
+		seqNum            uint32 = 1
+		earliestPTS       uint64
+		expectedBaseTime  uint64
+		hasBaseTime       bool
+		totalMediaDur     uint64
+		leadingExtraBytes int64
+		pendingMoofBuf    []byte
+	)
+
 	for nextWrite < len(pieces) {
 		winMu.Lock()
 		for {
@@ -780,6 +813,113 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 							break
 						}
 						bytesWritten += int64(len(flacBytes))
+					}
+				} else if enableFmp4Index {
+					pos := 0
+					for pos+8 <= len(item.data) {
+						b, ok := readBoxHeader(item.data, pos, len(item.data))
+						if !ok {
+							if _, err := bw.Write(item.data[pos:]); err != nil {
+								setErr(err)
+							}
+							bytesWritten += int64(len(item.data) - pos)
+							break
+						}
+						switch b.btype {
+						case [4]byte{'s', 't', 'y', 'p'},
+							[4]byte{'s', 'i', 'd', 'x'},
+							[4]byte{'m', 'f', 'r', 'a'},
+							[4]byte{'f', 'r', 'e', 'e'},
+							[4]byte{'p', 'r', 'f', 't'},
+							[4]byte{'e', 'm', 's', 'g'}:
+							extraDelta -= int64(b.end - b.start)
+
+						case [4]byte{'m', 'o', 'o', 'f'}:
+							if len(pendingMoofBuf) > 0 {
+								if _, err := bw.Write(pendingMoofBuf); err != nil {
+									setErr(err)
+									break
+								}
+								bytesWritten += int64(len(pendingMoofBuf))
+								pendingMoofBuf = nil
+							}
+							pendingMoofBuf = item.data[b.start:b.end]
+
+						case [4]byte{'m', 'd', 'a', 't'}:
+							mdatSlice := item.data[b.start:b.end]
+							if len(pendingMoofBuf) > 0 {
+								entry, err := NormalizeAndIndexMoofMdat(
+									pendingMoofBuf,
+									mdatSlice,
+									uint64(bytesWritten),
+									seqNum,
+									expectedBaseTime,
+									hasBaseTime,
+									initInfo,
+									extraDelta,
+								)
+								if err != nil {
+									setErr(fmt.Errorf("分片 %d 索引校验失败: %w", curIdx, err))
+									break
+								}
+								if !hasBaseTime {
+									earliestPTS = entry.BaseTime
+									hasBaseTime = true
+								}
+								expectedBaseTime = entry.BaseTime + uint64(entry.Duration)
+								totalMediaDur += uint64(entry.Duration)
+								seqNum++
+								frags = append(frags, entry)
+
+								if _, err := bw.Write(pendingMoofBuf); err != nil {
+									setErr(err)
+									break
+								}
+								if _, err := bw.Write(mdatSlice); err != nil {
+									setErr(err)
+									break
+								}
+								bytesWritten += int64(len(pendingMoofBuf) + len(mdatSlice))
+								pendingMoofBuf = nil
+							} else {
+								if _, err := bw.Write(mdatSlice); err != nil {
+									setErr(err)
+									break
+								}
+								if len(frags) > 0 {
+									frags[len(frags)-1].Size += uint32(len(mdatSlice))
+								} else {
+									leadingExtraBytes += int64(len(mdatSlice))
+								}
+								bytesWritten += int64(len(mdatSlice))
+							}
+
+						default:
+							boxSlice := item.data[b.start:b.end]
+							if _, err := bw.Write(boxSlice); err != nil {
+								setErr(err)
+								break
+							}
+							if len(frags) > 0 {
+								frags[len(frags)-1].Size += uint32(len(boxSlice))
+							} else {
+								leadingExtraBytes += int64(len(boxSlice))
+							}
+							bytesWritten += int64(len(boxSlice))
+						}
+						if pipeCtx.Err() != nil {
+							break
+						}
+						pos = b.end
+					}
+					if len(pendingMoofBuf) > 0 {
+						cp := make([]byte, len(pendingMoofBuf))
+						copy(cp, pendingMoofBuf)
+						pendingMoofBuf = cp
+					}
+					extraDelta += item.delta
+					if item.maxRepairedSz > maxRepairedPkt {
+						maxRepairedPkt = item.maxRepairedSz
 					}
 				} else {
 					if extraDelta != 0 {
@@ -817,6 +957,14 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		return nil, err
 	}
 
+	if len(pendingMoofBuf) > 0 {
+		if _, err := bw.Write(pendingMoofBuf); err != nil {
+			return nil, err
+		}
+		bytesWritten += int64(len(pendingMoofBuf))
+		pendingMoofBuf = nil
+	}
+
 	if err := bw.Flush(); err != nil {
 		return nil, err
 	}
@@ -825,15 +973,66 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		if _, err := outFile.WriteAt(finalInfo[:], 8); err != nil {
 			return nil, fmt.Errorf("回写 FLAC STREAMINFO 失败: %w", err)
 		}
-	} else if hasAlac && alacMaxFrameOff >= 0 && maxRepairedPkt > 0 && alacCfg.MaxFrameBytes > 0 && maxRepairedPkt > alacCfg.MaxFrameBytes {
-		var szBuf [4]byte
-		binary.BigEndian.PutUint32(szBuf[:], maxRepairedPkt)
-		if _, err := outFile.WriteAt(szBuf[:], alacMaxFrameOff); err != nil {
-			return nil, fmt.Errorf("回写 ALAC maxFrameBytes 失败: %w", err)
+	} else {
+		if hasAlac && alacMaxFrameOff >= 0 && maxRepairedPkt > 0 && alacCfg.MaxFrameBytes > 0 && maxRepairedPkt > alacCfg.MaxFrameBytes {
+			var szBuf [4]byte
+			binary.BigEndian.PutUint32(szBuf[:], maxRepairedPkt)
+			if _, err := outFile.WriteAt(szBuf[:], alacMaxFrameOff); err != nil {
+				return nil, fmt.Errorf("回写 ALAC maxFrameBytes 失败: %w", err)
+			}
+		}
+
+		if enableFmp4Index && len(frags) > 0 {
+			if err := PatchInitDurationsAt(outFile, initInfo, totalMediaDur); err != nil {
+				return nil, fmt.Errorf("回写 fMP4 总时长失败: %w", err)
+			}
+
+			if len(frags) <= math.MaxUint16 {
+				sidxSize := 40 + 12*len(frags)
+				rem := sidxReserveSize - sidxSize
+				if rem == 0 || rem >= 8 {
+					firstOff := uint64(rem) + uint64(leadingExtraBytes)
+					sidxBuf := BuildGlobalSIDX(initInfo.TrackID, initInfo.MediaTimescale, earliestPTS, firstOff, frags)
+					if _, err := outFile.WriteAt(sidxBuf, sidxSlotOffset); err != nil {
+						return nil, fmt.Errorf("回写全局 sidx 失败: %w", err)
+					}
+					if rem >= 8 {
+						if _, err := outFile.WriteAt(BuildFreeBox(rem), sidxSlotOffset+int64(len(sidxBuf))); err != nil {
+							return nil, fmt.Errorf("回写 sidx 尾部 free 失败: %w", err)
+						}
+					}
+					mfraBuf := BuildMFRA(initInfo.TrackID, frags)
+					if _, err := outFile.WriteAt(mfraBuf, bytesWritten); err != nil {
+						return nil, fmt.Errorf("写入尾部 mfra 失败: %w", err)
+					}
+					bytesWritten += int64(len(mfraBuf))
+				} else {
+					if err := outFile.Close(); err != nil {
+						return nil, err
+					}
+					outFileClosed = true
+					newTotal, err := rewriteIndexedFmp4WithExactSIDX(
+						opts.OutputPath,
+						sidxSlotOffset,
+						sidxReserveSize,
+						initInfo,
+						earliestPTS,
+						frags,
+					)
+					if err != nil {
+						return nil, fmt.Errorf("重写精确全局 sidx 失败: %w", err)
+					}
+					bytesWritten = newTotal
+				}
+			}
 		}
 	}
-	if err := outFile.Close(); err != nil {
-		return nil, err
+
+	if !outFileClosed {
+		if err := outFile.Close(); err != nil {
+			return nil, err
+		}
+		outFileClosed = true
 	}
 
 	success = true

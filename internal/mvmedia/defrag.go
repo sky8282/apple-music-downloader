@@ -16,6 +16,7 @@ const (
 	defragMdatHeader     uint64 = 8
 	defragMaxMdatPayload uint64 = (1 << 31) - 1 - defragMdatHeader
 	defragStcoLimit      uint64 = math.MaxUint32 - (64 << 20)
+	defragInterleaveMs   uint64 = 500
 
 	readaheadWindow  = 1 << 20
 	readaheadMinRead = 64 << 10
@@ -183,6 +184,7 @@ type defragChunk struct {
 	size        uint64
 	samples     uint32
 	description uint32
+	startTime   uint64
 }
 
 type defragGroupRun struct {
@@ -195,11 +197,12 @@ type defragGroupRun struct {
 }
 
 type defragTrack struct {
-	id       uint32
-	samples  []FragSample
-	chunks   []defragChunk
-	groups   []defragGroupRun
-	duration uint64
+	id        uint32
+	timescale uint32
+	samples   []FragSample
+	chunks    []defragChunk
+	groups    []defragGroupRun
+	duration  uint64
 }
 
 type defragFragment struct {
@@ -285,6 +288,7 @@ func Defragment(input io.ReaderAt, inputSize int64, output io.Writer, opts Defra
 	if err := defragValidateSourceRanges(tracks); err != nil {
 		return fmt.Errorf("validate source ranges: %w", err)
 	}
+	defragSplitChunksForInterleave(tracks, defragInterleaveMs)
 	if err := defragBuildProgressiveMoov(moov, tracks); err != nil {
 		return fmt.Errorf("build progressive moov: %w", err)
 	}
@@ -438,8 +442,9 @@ func defragCollectTracks(moov *Atom, fragments []defragFragment, mdats []defragM
 			return nil, fmt.Errorf("track %d has zero media timescale", id)
 		}
 		byID[id] = &defragTrack{
-			id:      id,
-			samples: make([]FragSample, 0, 4096),
+			id:        id,
+			timescale: ts,
+			samples:   make([]FragSample, 0, 4096),
 		}
 		order = append(order, id)
 	}
@@ -537,6 +542,7 @@ func defragCollectFragment(frag defragFragment, mdat defragMdat, mdatIdx int, tr
 				size:        sz,
 				samples:     uint32(len(trun.Samples)),
 				description: desc,
+				startTime:   td.duration,
 			})
 			for _, s := range trun.Samples {
 				td.samples = append(td.samples, s)
@@ -1178,6 +1184,60 @@ func defragEnsureTagMetadata(moov *Atom, tags []byte) error {
 	return nil
 }
 
+func defragSplitChunksForInterleave(tracks []*defragTrack, interleaveMs uint64) {
+	if len(tracks) <= 1 || interleaveMs == 0 {
+		return
+	}
+	for _, t := range tracks {
+		if t.timescale == 0 || len(t.chunks) == 0 {
+			continue
+		}
+		targetTicks := (uint64(t.timescale) * interleaveMs) / 1000
+		if targetTicks == 0 {
+			targetTicks = 1
+		}
+		newChunks := make([]defragChunk, 0, len(t.chunks))
+		samplePos := 0
+		var curDTS uint64
+		for _, c := range t.chunks {
+			rem := int(c.samples)
+			subOff := c.offset
+			for rem > 0 && samplePos < len(t.samples) {
+				subStart := curDTS
+				var subSize uint64
+				var subDur uint64
+				var subCount uint32
+				for rem > 0 && samplePos < len(t.samples) {
+					s := t.samples[samplePos]
+					dur := uint64(s.Duration)
+					if subCount > 0 && subDur+dur > targetTicks {
+						break
+					}
+					subSize += uint64(s.Size)
+					subDur += dur
+					subCount++
+					samplePos++
+					curDTS += dur
+					rem--
+				}
+				if subCount == 0 {
+					break
+				}
+				newChunks = append(newChunks, defragChunk{
+					mdat:        c.mdat,
+					offset:      subOff,
+					size:        subSize,
+					samples:     subCount,
+					description: c.description,
+					startTime:   subStart,
+				})
+				subOff += subSize
+			}
+		}
+		t.chunks = newChunks
+	}
+}
+
 func defragWriteOrder(tracks []*defragTrack) []defragChunkRef {
 	total := 0
 	for _, t := range tracks {
@@ -1188,6 +1248,25 @@ func defragWriteOrder(tracks []*defragTrack) []defragChunkRef {
 		for ci := range t.chunks {
 			order = append(order, defragChunkRef{track: ti, chunk: ci})
 		}
+	}
+	if len(tracks) > 1 {
+		sort.Slice(order, func(i, j int) bool {
+			a, b := order[i], order[j]
+			ta, tb := tracks[a.track], tracks[b.track]
+			ca, cb := ta.chunks[a.chunk], tb.chunks[b.chunk]
+			hiA, loA := bits.Mul64(ca.startTime, uint64(tb.timescale))
+			hiB, loB := bits.Mul64(cb.startTime, uint64(ta.timescale))
+			if hiA != hiB {
+				return hiA < hiB
+			}
+			if loA != loB {
+				return loA < loB
+			}
+			if a.track != b.track {
+				return a.track < b.track
+			}
+			return a.chunk < b.chunk
+		})
 	}
 	return order
 }

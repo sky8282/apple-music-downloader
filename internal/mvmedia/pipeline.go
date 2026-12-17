@@ -977,7 +977,54 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 	}
 
 	reportProgress(len(queue), "decrypt", true)
-	ilstTags := media.BuildIlstPayload(opts.Metadata, opts.CoverBytes)
+	finalMeta := opts.Metadata
+	if videoTrack != nil {
+		if finalMeta.MediaType == 0 {
+			finalMeta.MediaType = 6
+		}
+		if finalMeta.HDVideo == 0 {
+			switch {
+			case videoTrack.Height >= 2160:
+				finalMeta.HDVideo = 3
+			case videoTrack.Height >= 1080:
+				finalMeta.HDVideo = 2
+			case videoTrack.Height >= 720:
+				finalMeta.HDVideo = 1
+			}
+		}
+	}
+	if audioTrack != nil {
+		audioInfo := strings.ToLower(audioTrack.Codec + " " + audioTrack.Codecs + " " + audioTrack.GroupID)
+		if finalMeta.Codec == "" {
+			switch {
+			case strings.Contains(audioInfo, "ec-3") || strings.Contains(audioInfo, "atmos"):
+				finalMeta.Codec = "ec-3"
+			case strings.Contains(audioInfo, "ac-3"):
+				finalMeta.Codec = "ac-3"
+			case strings.Contains(audioInfo, "alac"):
+				finalMeta.Codec = "alac"
+			case strings.Contains(audioInfo, "mp4a") || strings.Contains(audioInfo, "aac"):
+				finalMeta.Codec = "aac"
+			}
+		}
+		if finalMeta.Mixer == "" && (strings.Contains(audioInfo, "atmos") || strings.Contains(audioInfo, "ec-3")) {
+			finalMeta.Mixer = "atmos"
+		}
+	}
+	if finalMeta.DurationInMillis == 0 {
+		var durSec float64
+		if vPrep != nil && vPrep.playlist.Duration > durSec {
+			durSec = vPrep.playlist.Duration
+		}
+		if aPrep != nil && aPrep.playlist.Duration > durSec {
+			durSec = aPrep.playlist.Duration
+		}
+		if durSec > 0 {
+			finalMeta.DurationInMillis = uint64(durSec * 1000)
+		}
+	}
+
+	ilstTags := media.BuildIlstPayload(finalMeta, opts.CoverBytes)
 	defragOpts := MVDefragOptions().WithTags(ilstTags)
 	if radioOnly {
 		defragOpts = SongDefragOptions().WithTags(ilstTags)
@@ -988,7 +1035,7 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 		if readErr != nil {
 			return fmt.Errorf("去分片失败(%v)且回退读取失败: %w", err, readErr)
 		}
-		tagged, _, _ := media.InjectMP4Tags(rawFmp4, opts.Metadata, opts.CoverBytes, 0)
+		tagged, _, _ := media.InjectMP4Tags(rawFmp4, finalMeta, opts.CoverBytes, 0)
 		if writeErr := os.WriteFile(opts.OutputPath, tagged, 0644); writeErr != nil {
 			return fmt.Errorf("去分片失败(%v)且回退写入失败: %w", err, writeErr)
 		}

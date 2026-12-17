@@ -393,29 +393,43 @@ func GetToken() (string, error) {
 }
 
 func GetStationResp(storefront string, id string, account *structs.Account) (*structs.StationResp, error) {
-	req, err := http.NewRequest("GET", fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/stations/%s", storefront, id), nil)
-	if err != nil {
-		return nil, err
+	includes := []string{"radio-show,station-genres", "radio-show", ""}
+	var lastErr error
+	for i, inc := range includes {
+		req, err := http.NewRequest("GET", fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/stations/%s", storefront, id), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", core.DeveloperToken))
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
+		req.Header.Set("Origin", "https://music.apple.com")
+		query := url.Values{}
+		if inc != "" {
+			query.Set("include", inc)
+		}
+		query.Set("l", core.Config.Language)
+		req.URL.RawQuery = query.Encode()
+
+		do, err := apiClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if do.StatusCode == http.StatusBadRequest && i < len(includes)-1 {
+			do.Body.Close()
+			lastErr = errors.New(do.Status)
+			continue
+		}
+		if do.StatusCode != http.StatusOK {
+			do.Body.Close()
+			return nil, errors.New(do.Status)
+		}
+
+		obj := new(structs.StationResp)
+		err = json.NewDecoder(do.Body).Decode(&obj)
+		do.Body.Close()
+		return obj, err
 	}
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", core.DeveloperToken))
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
-	req.Header.Set("Origin", "https://music.apple.com")
-	query := url.Values{}
-	query.Set("l", core.Config.Language)
-	req.URL.RawQuery = query.Encode()
-	
-	do, err := apiClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer do.Body.Close()
-	if do.StatusCode != http.StatusOK {
-		return nil, errors.New(do.Status)
-	}
-	
-	obj := new(structs.StationResp)
-	err = json.NewDecoder(do.Body).Decode(&obj)
-	return obj, err
+	return nil, lastErr
 }
 
 func GetStationAssetsUrl(id string, account *structs.Account) (string, string, error) {

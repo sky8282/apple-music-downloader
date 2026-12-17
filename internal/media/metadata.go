@@ -35,6 +35,8 @@ type MP4Metadata struct {
 	Rating           uint8
 	Explicit         bool
 	DurationInMillis uint64
+	MediaType        uint8
+	HDVideo          uint8
 }
 
 func buildTagAtom(atomType [4]byte, data []byte, dataType uint32) []byte {
@@ -148,6 +150,14 @@ func buildMetadataAtoms(meta MP4Metadata, coverBuf []byte) [][]byte {
 	if cmtVal != "" {
 		atoms = append(atoms, buildTagAtom([4]byte{0xA9, 'c', 'm', 't'}, []byte(cmtVal), 1))
 	}
+	if meta.Description != "" {
+		shortDesc := meta.Description
+		if runes := []rune(shortDesc); len(runes) > 255 {
+			shortDesc = string(runes[:255])
+		}
+		atoms = append(atoms, buildTagAtom([4]byte{'d', 'e', 's', 'c'}, []byte(shortDesc), 1))
+		atoms = append(atoms, buildTagAtom([4]byte{'l', 'd', 'e', 's'}, []byte(meta.Description), 1))
+	}
 	if meta.Lyrics != "" {
 		atoms = append(atoms, buildTagAtom([4]byte{0xA9, 'l', 'y', 'r'}, []byte(meta.Lyrics), 1))
 	}
@@ -195,6 +205,12 @@ func buildMetadataAtoms(meta MP4Metadata, coverBuf []byte) [][]byte {
 		atoms = append(atoms, buildFreeformAtom("explicit", "true", "com.apple.iTunes"))
 		atoms = append(atoms, buildFreeformAtom("parentalWarning", "true", "com.apple.iTunes"))
 		atoms = append(atoms, buildFreeformAtom("rtng", "1", "com.apple.iTunes"))
+	}
+	if meta.MediaType > 0 {
+		atoms = append(atoms, buildTagAtom([4]byte{'s', 't', 'i', 'k'}, []byte{meta.MediaType}, 21))
+	}
+	if meta.HDVideo > 0 {
+		atoms = append(atoms, buildTagAtom([4]byte{'h', 'd', 'v', 'd'}, []byte{meta.HDVideo}, 21))
 	}
 	return atoms
 }
@@ -297,7 +313,7 @@ func rewriteAudioFtyp(u8 []byte, topBoxes, moovBoxes []boxHdr) ([]byte, int, int
 	}
 
 	newFtyp := []byte{
-		0, 0, 0, 32,
+		0, 0, 0, 36,
 		'f', 't', 'y', 'p',
 		'M', '4', 'A', ' ',
 		0, 0, 0, 1,
@@ -305,6 +321,7 @@ func rewriteAudioFtyp(u8 []byte, topBoxes, moovBoxes []boxHdr) ([]byte, int, int
 		'm', 'p', '4', '2',
 		'i', 's', 'o', 'm',
 		'i', 's', 'o', '5',
+		'i', 's', 'o', '6',
 	}
 	if bytes.Equal(u8[ftyp.start:ftyp.end], newFtyp) {
 		return u8, 0, 0, false
@@ -420,6 +437,35 @@ func InjectMP4Tags(input []byte, meta MP4Metadata, coverBuf []byte, baseOffset i
 			return u8, int64(len(u8) - origLen), stsdMerged
 		}
 		moovBoxes = readChildBoxes(u8, moov.dataStart, moov.end)
+	}
+
+	if mvex, ok := findBox(moovBoxes, [4]byte{'m', 'v', 'e', 'x'}); ok {
+		if _, hasMehd := findBox(readChildBoxes(u8, mvex.dataStart, mvex.end), [4]byte{'m', 'e', 'h', 'd'}); !hasMehd {
+			mehdBuf := BuildMEHD(0)
+			mehdDelta := len(mehdBuf)
+			binary.BigEndian.PutUint32(u8[mvex.start:mvex.start+4], uint32((mvex.end-mvex.start)+mehdDelta))
+			binary.BigEndian.PutUint32(u8[moov.start:moov.start+4], uint32((moov.end-moov.start)+mehdDelta))
+			shiftChunkOffsetsInPlace(u8, moov.dataStart, moov.end, baseOffset+int64(mvex.dataStart), int64(mehdDelta))
+
+			newU8 := make([]byte, 0, len(u8)+mehdDelta)
+			newU8 = append(newU8, u8[:mvex.dataStart]...)
+			newU8 = append(newU8, mehdBuf...)
+			newU8 = append(newU8, u8[mvex.dataStart:]...)
+			u8 = newU8
+
+			for _, top := range readChildBoxes(u8, 0, len(u8)) {
+				if top.btype == [4]byte{'m', 'o', 'o', 'f'} {
+					patchMoofTFHD(u8, top, int64(mehdDelta), false)
+				}
+			}
+
+			topBoxes = readChildBoxes(u8, 0, len(u8))
+			moov, ok = findBox(topBoxes, [4]byte{'m', 'o', 'o', 'v'})
+			if !ok {
+				return u8, int64(len(u8) - origLen), stsdMerged
+			}
+			moovBoxes = readChildBoxes(u8, moov.dataStart, moov.end)
+		}
 	}
 
 	if meta.DurationInMillis > 0 {
