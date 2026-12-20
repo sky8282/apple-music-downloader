@@ -8,7 +8,7 @@ import (
 	"io"
 	"main/internal/core"
 	"main/internal/parser"
-	"main/utils/structs"
+	"main/internal/structs"
 	"net/http"
 	"net/url"
 	"os"

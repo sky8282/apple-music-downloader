@@ -1001,11 +1001,6 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 							return nil, fmt.Errorf("回写 sidx 尾部 free 失败: %w", err)
 						}
 					}
-					mfraBuf := BuildMFRA(initInfo.TrackID, frags)
-					if _, err := outFile.WriteAt(mfraBuf, bytesWritten); err != nil {
-						return nil, fmt.Errorf("写入尾部 mfra 失败: %w", err)
-					}
-					bytesWritten += int64(len(mfraBuf))
 				} else {
 					if err := outFile.Close(); err != nil {
 						return nil, err

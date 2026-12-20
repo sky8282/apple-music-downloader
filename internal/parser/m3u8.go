@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"main/internal/core"
-	"main/utils/structs"
+	"main/internal/structs"
 	"net/http"
 	"net/url"
 	"os"

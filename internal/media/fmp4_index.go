@@ -66,38 +66,6 @@ func BuildGlobalSIDX(trackID, timescale uint32, earliestPTS, firstOffset uint64,
 	return buf
 }
 
-func BuildMFRA(trackID uint32, frags []FragmentIndexEntry) []byte {
-	tfraSize := 24 + 19*len(frags)
-	mfroSize := 16
-	mfraSize := 8 + tfraSize + mfroSize
-
-	buf := make([]byte, mfraSize)
-	binary.BigEndian.PutUint32(buf[0:4], uint32(mfraSize))
-	copy(buf[4:8], "mfra")
-
-	off := 8
-	binary.BigEndian.PutUint32(buf[off:off+4], uint32(tfraSize))
-	copy(buf[off+4:off+8], "tfra")
-	buf[off+8] = 1
-	binary.BigEndian.PutUint32(buf[off+12:off+16], trackID)
-	binary.BigEndian.PutUint32(buf[off+20:off+24], uint32(len(frags)))
-	off += 24
-
-	for _, f := range frags {
-		binary.BigEndian.PutUint64(buf[off:off+8], f.BaseTime)
-		binary.BigEndian.PutUint64(buf[off+8:off+16], f.MoofOffset)
-		buf[off+16] = 1
-		buf[off+17] = 1
-		buf[off+18] = 1
-		off += 19
-	}
-
-	binary.BigEndian.PutUint32(buf[off:off+4], uint32(mfroSize))
-	copy(buf[off+4:off+8], "mfro")
-	binary.BigEndian.PutUint32(buf[off+12:off+16], uint32(mfraSize))
-	return buf
-}
-
 func BuildFreeBox(size int) []byte {
 	if size < 8 {
 		return nil
@@ -504,14 +472,7 @@ func rewriteIndexedFmp4WithExactSIDX(
 ) (int64, error) {
 	sidxSize := 40 + 12*len(frags)
 	delta := int64(sidxSize) - int64(sidxReserveSize)
-
-	updatedFrags := make([]FragmentIndexEntry, len(frags))
-	for i, f := range frags {
-		f.MoofOffset = uint64(int64(f.MoofOffset) + delta)
-		updatedFrags[i] = f
-	}
-	sidxBuf := BuildGlobalSIDX(initInfo.TrackID, initInfo.MediaTimescale, earliestPTS, 0, updatedFrags)
-	mfraBuf := BuildMFRA(initInfo.TrackID, updatedFrags)
+	sidxBuf := BuildGlobalSIDX(initInfo.TrackID, initInfo.MediaTimescale, earliestPTS, 0, frags)
 
 	inFile, err := os.Open(filePath)
 	if err != nil {
@@ -596,12 +557,6 @@ func rewriteIndexedFmp4WithExactSIDX(
 			totalWritten += copied
 		}
 	}
-
-	if _, err := bw.Write(mfraBuf); err != nil {
-		cleanup()
-		return 0, err
-	}
-	totalWritten += int64(len(mfraBuf))
 
 	if err := bw.Flush(); err != nil {
 		cleanup()
