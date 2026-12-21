@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"crypto/tls"
 	"main/internal/structs"
 	"main/internal/wrapper"
 	"net"
@@ -114,14 +115,22 @@ func NewMediaHTTPClient() *http.Client {
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}
+		readBufBytes := Config.NetworkReadBufferKB * 1024
+		if readBufBytes <= 0 || readBufBytes > 256*1024 {
+			readBufBytes = 256 * 1024
+		}
 		tr := &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			MaxIdleConns:          256,
 			MaxIdleConnsPerHost:   128,
+			MaxConnsPerHost:       128,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-			ForceAttemptHTTP2:     true,
+			ReadBufferSize:        readBufBytes,
+			WriteBufferSize:       64 * 1024,
+			ForceAttemptHTTP2:     false,
+			TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				host, port, err := net.SplitHostPort(addr)
 				if err == nil {
@@ -193,7 +202,6 @@ func LoadConfig(configPath string) error {
 	fmt.Printf("%s : %s\n", green("ALAC 转 FLAC"), red(Config.AlacToFlac))
 
 	WrapperClient = wrapper.NewClient(Config.DeviceID, Config.RinhaPython, Config.RinhaWorkerScript)
-	go WrapperClient.Warmup(context.Background())
 
 	useAutoDetect := true
 	if Config.MaxPathLength > 0 {

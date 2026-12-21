@@ -74,6 +74,8 @@ type RinhaPool struct {
 	slots      []*rinhaSlot
 	free       chan *rinhaSlot
 	reqID      atomic.Uint64
+	warmupOnce sync.Once
+	closed     atomic.Bool
 }
 
 func NewRinhaPool(pythonBin, scriptPath string) *RinhaPool {
@@ -225,6 +227,9 @@ func (p *RinhaPool) DeriveKey(ctx context.Context, contentKey, deviceID, skdURI 
 	defer func() {
 		p.free <- slot
 	}()
+	p.warmupOnce.Do(func() {
+		go p.Warmup(context.Background())
+	})
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
@@ -308,7 +313,7 @@ func (p *RinhaPool) Warmup(ctx context.Context) {
 			}()
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if s.proc != nil {
+			if p.closed.Load() || s.proc != nil {
 				return
 			}
 			proc, err := p.spawnWorker()
@@ -326,6 +331,7 @@ func (p *RinhaPool) Warmup(ctx context.Context) {
 }
 
 func (p *RinhaPool) Close() {
+	p.closed.Store(true)
 	for _, slot := range p.slots {
 		slot.mu.Lock()
 		if slot.proc != nil {

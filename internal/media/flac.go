@@ -643,6 +643,164 @@ func (e *FlacStreamEncoder) buildStreamInfo(md5Digest [16]byte) [34]byte {
 	return info
 }
 
+type DecodedAlacFragment struct {
+	PCM          []int32
+	SampleCounts []int
+}
+
+func DecodeAlacFragmentToPCM(fragment []byte, dec *AlacDecoder, cfg *AlacConfig, tmpPCM []int32) *DecodedAlacFragment {
+	res := &DecodedAlacFragment{}
+	if dec == nil || cfg == nil || len(fragment) < 8 {
+		return res
+	}
+	pos := 0
+	var pendingMoof boxHdr
+	hasPendingMoof := false
+	for pos+8 <= len(fragment) {
+		b, ok := readBoxHeader(fragment, pos, len(fragment))
+		if !ok {
+			break
+		}
+		switch b.btype {
+		case [4]byte{'m', 'o', 'o', 'f'}:
+			pendingMoof = b
+			hasPendingMoof = true
+		case [4]byte{'m', 'd', 'a', 't'}:
+			if hasPendingMoof {
+				decodeMoofMdatToPCM(fragment, pendingMoof, b, dec, cfg, tmpPCM, res)
+				hasPendingMoof = false
+			}
+		}
+		pos = b.end
+	}
+	return res
+}
+
+func decodeMoofMdatToPCM(bytes []byte, moof, mdat boxHdr, dec *AlacDecoder, cfg *AlacConfig, tmpPCM []int32, out *DecodedAlacFragment) {
+	mdatCursor := mdat.dataStart
+	mp := moof.dataStart
+
+	for mp+8 <= moof.end {
+		child, ok := readBoxHeader(bytes, mp, moof.end)
+		if !ok {
+			break
+		}
+		if child.btype == [4]byte{'t', 'r', 'a', 'f'} {
+			var defaultSampleSize uint32
+			var truns []cbcsTrunData
+			tp := child.dataStart
+			for tp+8 <= child.end {
+				tb, ok := readBoxHeader(bytes, tp, child.end)
+				if !ok {
+					break
+				}
+				switch tb.btype {
+				case [4]byte{'t', 'f', 'h', 'd'}:
+					if tb.dataStart+8 <= tb.end {
+						flags := readU32(bytes, tb.dataStart) & 0x00ffffff
+						c := tb.dataStart + 8
+						if (flags & 0x000001) != 0 {
+							c += 8
+						}
+						if (flags & 0x000002) != 0 {
+							c += 4
+						}
+						if (flags & 0x000008) != 0 {
+							c += 4
+						}
+						if (flags&0x000010) != 0 && c+4 <= tb.end {
+							defaultSampleSize = readU32(bytes, c)
+						}
+					}
+				case [4]byte{'t', 'r', 'u', 'n'}:
+					if tb.dataStart+8 <= tb.end {
+						flags := readU32(bytes, tb.dataStart) & 0x00ffffff
+						count := int(readU32(bytes, tb.dataStart+4))
+						c := tb.dataStart + 8
+						hasDataOffset := false
+						var dataOffset int32
+						if (flags&0x000001) != 0 && c+4 <= tb.end {
+							hasDataOffset = true
+							dataOffset = readI32(bytes, c)
+							c += 4
+						}
+						if (flags & 0x000004) != 0 {
+							c += 4
+						}
+						hasDur := (flags & 0x000100) != 0
+						hasSize := (flags & 0x000200) != 0
+						hasFlags := (flags & 0x000400) != 0
+						hasCto := (flags & 0x000800) != 0
+						sizes := make([]uint32, 0, count)
+						for i := 0; i < count; i++ {
+							if hasDur {
+								c += 4
+							}
+							if hasSize {
+								if c+4 > tb.end {
+									break
+								}
+								sizes = append(sizes, readU32(bytes, c))
+								c += 4
+							} else {
+								sizes = append(sizes, defaultSampleSize)
+							}
+							if hasFlags {
+								c += 4
+							}
+							if hasCto {
+								c += 4
+							}
+						}
+						truns = append(truns, cbcsTrunData{
+							hasDataOffset: hasDataOffset,
+							dataOffset:    dataOffset,
+							sizes:         sizes,
+						})
+					}
+				}
+				tp = tb.end
+			}
+
+			for _, trun := range truns {
+				cursor := mdatCursor
+				if trun.hasDataOffset {
+					cand := int64(moof.start) + int64(trun.dataOffset)
+					if cand >= int64(mdat.dataStart) && cand <= int64(mdat.end) {
+						cursor = int(cand)
+					}
+				}
+				for _, szU32 := range trun.sizes {
+					sz := int(szU32)
+					if sz < 0 || sz > mdat.end-cursor {
+						break
+					}
+					pkt := bytes[cursor : cursor+sz]
+					samples, err := dec.DecodePacket(pkt, tmpPCM)
+					if err != nil {
+						if repaired, ok := RepairAlacPacketCopy(pkt, cfg); ok {
+							samples, err = dec.DecodePacket(repaired, tmpPCM)
+						}
+						if err != nil {
+							fallbackSamples := int(cfg.MaxBlock)
+							if fallbackSamples <= 0 || fallbackSamples > 65535 {
+								fallbackSamples = 4096
+							}
+							clear(tmpPCM[:fallbackSamples*dec.Channels])
+							samples = fallbackSamples
+						}
+					}
+					out.PCM = append(out.PCM, tmpPCM[:samples*dec.Channels]...)
+					out.SampleCounts = append(out.SampleCounts, samples)
+					cursor += sz
+				}
+				mdatCursor = cursor
+			}
+		}
+		mp = child.end
+	}
+}
+
 func (e *FlacStreamEncoder) encodePacket(packet []byte) error {
 	samples, err := e.decoder.DecodePacket(packet, e.pcmBuf)
 	if err != nil {
@@ -658,6 +816,29 @@ func (e *FlacStreamEncoder) encodePacket(packet []byte) error {
 			samples = fallbackSamples
 		}
 	}
+	return e.encodePCM(e.pcmBuf[:samples*e.channels], samples)
+}
+
+func (e *FlacStreamEncoder) EncodeDecodedFragment(decoded *DecodedAlacFragment) ([]byte, error) {
+	e.outBuf = e.outBuf[:0]
+	if decoded == nil || len(decoded.SampleCounts) == 0 {
+		return nil, nil
+	}
+	off := 0
+	for _, samples := range decoded.SampleCounts {
+		n := samples * e.channels
+		if off+n > len(decoded.PCM) {
+			break
+		}
+		if err := e.encodePCM(decoded.PCM[off:off+n], samples); err != nil {
+			return nil, err
+		}
+		off += n
+	}
+	return e.outBuf, nil
+}
+
+func (e *FlacStreamEncoder) encodePCM(pcm []int32, samples int) error {
 	if samples < 1 || samples > 65535 {
 		return fmt.Errorf("FLAC 块样本数超范围: %d", samples)
 	}
@@ -666,7 +847,7 @@ func (e *FlacStreamEncoder) encodePacket(packet []byte) error {
 	bps := int((e.bits + 7) / 8)
 	e.md5Chunk = e.md5Chunk[:0]
 	var le [4]byte
-	for _, v := range e.pcmBuf[:pcmLen] {
+	for _, v := range pcm[:pcmLen] {
 		binary.LittleEndian.PutUint32(le[:], uint32(v))
 		e.md5Chunk = append(e.md5Chunk, le[:bps]...)
 	}
@@ -678,7 +859,7 @@ func (e *FlacStreamEncoder) encodePacket(packet []byte) error {
 	for f := 0; f < samples; f++ {
 		base := f * e.channels
 		for c := 0; c < e.channels; c++ {
-			e.chBufs[c] = append(e.chBufs[c], int64(e.pcmBuf[base+c]))
+			e.chBufs[c] = append(e.chBufs[c], int64(pcm[base+c]))
 		}
 	}
 
@@ -805,9 +986,7 @@ func (e *FlacStreamEncoder) TranscodeFragment(fragment []byte) ([]byte, error) {
 		}
 		pos = b.end
 	}
-	out := make([]byte, len(e.outBuf))
-	copy(out, e.outBuf)
-	return out, nil
+	return e.outBuf, nil
 }
 
 func (e *FlacStreamEncoder) transcodeMoofMdat(bytes []byte, moof, mdat boxHdr) error {

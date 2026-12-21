@@ -386,6 +386,275 @@ func (d *AlacDecoder) DecodePacketInspect(packet []byte) (int, bool, error) {
 	return n, hitFFmpegBug, err
 }
 
+func alacDynDecompValidate(r *alacBitReader, pb, mb, kb uint32, bitSize uint32, numSamples int, hitFFmpegBug *bool) error {
+	var zmode uint32
+	c := 0
+
+	for c < numSamples {
+		if r.bitPos >= r.maxBit {
+			return errors.New("ALAC 比特流截断")
+		}
+		m := mb >> alacQBShift
+		k := alacLg3a(m)
+		if k > kb {
+			k = kb
+		}
+		mEff := (uint32(1) << k) - 1
+		n := r.dynGet(mEff, k, bitSize)
+
+		ndecode := n + zmode
+		c++
+
+		if zmode != 0 && n == alacMaxMeanClamp && c < numSamples && hitFFmpegBug != nil {
+			*hitFFmpegBug = true
+		}
+
+		if n > alacMaxMeanClamp {
+			mb = alacMeanClampVal
+		} else {
+			mb = pb*ndecode + mb - ((pb * mb) >> alacQBShift)
+		}
+		zmode = 0
+
+		if ((mb << alacMMulShift) < alacQB) && c < numSamples {
+			zmode = 1
+			kz := alacLead32(mb) - alacBitOff + ((mb + alacMOff) >> alacMDenShift)
+			if kz > kb {
+				kz = kb
+			}
+			mz := ((uint32(1) << kz) - 1) & 0xffff
+			run := int(r.dynGet(mz, kz, 16))
+			if run > numSamples-c {
+				return errors.New("ALAC 零游程超出帧样本数")
+			}
+			c += run
+			if run >= 65535 {
+				zmode = 0
+			}
+			mb = 0
+		}
+	}
+	if r.bitPos > r.maxBit {
+		return errors.New("ALAC 比特流截断")
+	}
+	return nil
+}
+
+func (d *AlacDecoder) ValidatePacketStrict(packet []byte) (int, bool, error) {
+	if len(packet) == 0 {
+		return 0, false, errors.New("空 ALAC 帧")
+	}
+	r := newAlacBitReader(packet)
+	chIdx := 0
+	outSamples := -1
+	hitFFmpegBug := false
+	bd := uint32(d.BitDepth)
+
+	for {
+		if r.bitsLeft() < 3 {
+			return 0, false, errors.New("ALAC 帧缺少结束标记 (ID_END)")
+		}
+		tag := r.read(3)
+		if tag == alacTagEND {
+			if r.bitsLeft() > 8 {
+				return 0, false, errors.New("ALAC 帧尾部存在多余数据")
+			}
+			break
+		}
+
+		switch tag {
+		case alacTagSCE, alacTagLFE:
+			if chIdx >= d.Channels || r.bitsLeft() < 20 {
+				return 0, false, errors.New("ALAC SCE 头部异常")
+			}
+			_ = r.read(4)
+			if r.read(12) != 0 {
+				return 0, false, errors.New("ALAC SCE 保留位非零")
+			}
+			partial := r.read(1)
+			bytesShifted := r.read(2)
+			escape := r.read(1)
+			if bytesShifted == 3 {
+				return 0, false, errors.New("ALAC bytesShifted 非法")
+			}
+			shift := bytesShifted * 8
+			if shift >= bd {
+				return 0, false, errors.New("ALAC shift 超过位深")
+			}
+
+			numSamples := int(d.FrameLength)
+			if partial != 0 {
+				if r.bitsLeft() < 32 {
+					return 0, false, errors.New("ALAC SCE 样本数截断")
+				}
+				numSamples = int(r.read(32))
+			}
+			if numSamples <= 0 || numSamples > int(d.FrameLength) {
+				return 0, false, fmt.Errorf("ALAC SCE 样本数非法: %d", numSamples)
+			}
+			if outSamples < 0 {
+				outSamples = numSamples
+			} else if outSamples != numSamples {
+				return 0, false, errors.New("ALAC 多声道样本数不一致")
+			}
+
+			if escape == 0 {
+				if r.bitsLeft() < 32 {
+					return 0, false, errors.New("ALAC SCE 预测参数截断")
+				}
+				_ = r.read(24)
+				pbFactorU := r.read(3)
+				numU := int(r.read(5))
+				if r.bitsLeft() < numU*16 {
+					return 0, false, errors.New("ALAC SCE 预测系数截断")
+				}
+				r.advance(numU * 16)
+				if bytesShifted != 0 {
+					if r.bitsLeft() < numSamples*int(shift) {
+						return 0, false, errors.New("ALAC SCE shift 位截断")
+					}
+					r.advance(numSamples * int(shift))
+				}
+				chanBits := bd - shift
+				pbLocal := (uint32(d.PB) * pbFactorU) >> 2
+				if err := alacDynDecompValidate(r, pbLocal, uint32(d.MB), uint32(d.KB), chanBits, numSamples, &hitFFmpegBug); err != nil {
+					return 0, false, err
+				}
+			} else {
+				if r.bitsLeft() < numSamples*int(bd) {
+					return 0, false, errors.New("ALAC SCE 无压缩样本截断")
+				}
+				r.advance(numSamples * int(bd))
+			}
+			chIdx++
+
+		case alacTagCPE:
+			if chIdx+1 >= d.Channels || r.bitsLeft() < 20 {
+				return 0, false, errors.New("ALAC CPE 头部异常")
+			}
+			_ = r.read(4)
+			if r.read(12) != 0 {
+				return 0, false, errors.New("ALAC CPE 保留位非零")
+			}
+			partial := r.read(1)
+			bytesShifted := r.read(2)
+			escape := r.read(1)
+			if bytesShifted == 3 {
+				return 0, false, errors.New("ALAC bytesShifted 非法")
+			}
+			shift := bytesShifted * 8
+			if shift >= bd {
+				return 0, false, errors.New("ALAC shift 超过位深")
+			}
+
+			numSamples := int(d.FrameLength)
+			if partial != 0 {
+				if r.bitsLeft() < 32 {
+					return 0, false, errors.New("ALAC CPE 样本数截断")
+				}
+				numSamples = int(r.read(32))
+			}
+			if numSamples <= 0 || numSamples > int(d.FrameLength) {
+				return 0, false, fmt.Errorf("ALAC CPE 样本数非法: %d", numSamples)
+			}
+			if outSamples < 0 {
+				outSamples = numSamples
+			} else if outSamples != numSamples {
+				return 0, false, errors.New("ALAC 多声道样本数不一致")
+			}
+
+			if escape == 0 {
+				if r.bitsLeft() < 32 {
+					return 0, false, errors.New("ALAC CPE 预测参数截断")
+				}
+				_ = r.read(24)
+				pbFactorU := r.read(3)
+				numU := int(r.read(5))
+				if r.bitsLeft() < numU*16+16 {
+					return 0, false, errors.New("ALAC CPE U 系数截断")
+				}
+				r.advance(numU * 16)
+				_ = r.read(8)
+				pbFactorV := r.read(3)
+				numV := int(r.read(5))
+				if r.bitsLeft() < numV*16 {
+					return 0, false, errors.New("ALAC CPE V 系数截断")
+				}
+				r.advance(numV * 16)
+				if bytesShifted != 0 {
+					if r.bitsLeft() < numSamples*2*int(shift) {
+						return 0, false, errors.New("ALAC CPE shift 位截断")
+					}
+					r.advance(numSamples * 2 * int(shift))
+				}
+				chanBits := bd - shift + 1
+				if chanBits > 32 {
+					chanBits = 32
+				}
+				pbU := (uint32(d.PB) * pbFactorU) >> 2
+				if err := alacDynDecompValidate(r, pbU, uint32(d.MB), uint32(d.KB), chanBits, numSamples, &hitFFmpegBug); err != nil {
+					return 0, false, err
+				}
+				pbV := (uint32(d.PB) * pbFactorV) >> 2
+				if err := alacDynDecompValidate(r, pbV, uint32(d.MB), uint32(d.KB), chanBits, numSamples, &hitFFmpegBug); err != nil {
+					return 0, false, err
+				}
+			} else {
+				if r.bitsLeft() < numSamples*2*int(bd) {
+					return 0, false, errors.New("ALAC CPE 无压缩样本截断")
+				}
+				r.advance(numSamples * 2 * int(bd))
+			}
+			chIdx += 2
+
+		case alacTagDSE:
+			if r.bitsLeft() < 13 {
+				return 0, false, errors.New("ALAC DSE 截断")
+			}
+			_ = r.read(4)
+			align := r.read(1)
+			cnt := int(r.read(8))
+			if cnt == 255 {
+				if r.bitsLeft() < 8 {
+					return 0, false, errors.New("ALAC DSE 扩展长度截断")
+				}
+				cnt += int(r.read(8))
+			}
+			if align != 0 {
+				r.alignByte()
+			}
+			if r.bitsLeft() < cnt*8 {
+				return 0, false, errors.New("ALAC DSE 负载截断")
+			}
+			r.advance(cnt * 8)
+
+		case alacTagFIL:
+			if r.bitsLeft() < 4 {
+				return 0, false, errors.New("ALAC FIL 截断")
+			}
+			cnt := int(r.read(4))
+			if cnt == 15 {
+				if r.bitsLeft() < 8 {
+					return 0, false, errors.New("ALAC FIL 长度截断")
+				}
+				cnt += int(r.read(8)) - 1
+			}
+			if r.bitsLeft() < cnt*8 {
+				return 0, false, errors.New("ALAC FIL 负载截断")
+			}
+			r.advance(cnt * 8)
+
+		default:
+			return 0, false, fmt.Errorf("不支持的 ALAC 元素标签: %d", tag)
+		}
+	}
+
+	if chIdx != d.Channels || outSamples <= 0 {
+		return 0, false, fmt.Errorf("ALAC 校验声道不完整: got %d want %d", chIdx, d.Channels)
+	}
+	return outSamples, hitFFmpegBug, nil
+}
+
 func (d *AlacDecoder) decodePacket(packet []byte, dst []int32, strict bool, hitFFmpegBug *bool) (int, error) {
 	if len(packet) == 0 {
 		return 0, errors.New("空 ALAC 帧")

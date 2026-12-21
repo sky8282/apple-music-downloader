@@ -591,13 +591,16 @@ func analyzeAlacMoofMdat(bytes []byte, moof, mdat boxHdr, cfg *AlacConfig, dec *
 						repaired++
 					}
 					if dec != nil {
-						nSamples, hitFFmpegBug, err := dec.DecodePacketInspect(pkt)
+						nSamples, hitFFmpegBug, err := dec.ValidatePacketStrict(pkt)
 						if err != nil || hitFFmpegBug {
 							sizeOff := trun.sizeOffs[i]
 							if sizeOff < 0 && len(trun.sizes) == 1 && tfhdDefSizeOff >= 0 {
 								sizeOff = tfhdDefSizeOff
 							}
 							if sizeOff >= 0 {
+								if err == nil {
+									nSamples, err = dec.DecodePacket(pkt, nil)
+								}
 								if err != nil {
 									expectedSamples := int(trun.durs[i])
 									if expectedSamples <= 0 || expectedSamples > int(cfg.MaxBlock) {

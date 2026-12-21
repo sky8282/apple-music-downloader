@@ -15,11 +15,13 @@
 - **音质支持**：Hi-Res Lossless（最高 24-bit / 192kHz ALAC）、Lossless ALAC、本地纯 Go 转码 FLAC、Dolby Atmos（E-AC-3 JOC）、AAC（AAC-LC / AAC / Binaural / Downmix）。
 - **多账号全区域调度与兜底**：支持多区域账号配置、启动自动版权预检、多端口轮询负载均衡、单账号失败自动重试并无缝切换下一个可用账号。
 - **全后端解密兼容**：统一兼容 **明文 AES-128 Key (CBCS)**、**FairPlay Lite 模板 (`ctx` + `state`)**、**原始密文 `contentKey`/`ckc` + 常驻 Python Rinha Worker 池离线派生**，以及 MV/电台内置纯 Go **PlayReady & Widevine CDM**。
-- **音频容器规范（保留 fMP4 全局索引 + 去尾部 `mfra`）**：强制写入 Apple iTunes 标准 `M4A ` 品牌头，移除所有分片级冗余盒子与尾部 `mfra`，重建 `mehd` 与单一全局 `sidx` 索引，实现 HTTP Range 秒开与毫秒级精准 Seek。
-- **视频容器规范（纯 Go 去分片 + 500ms 音视频交错）**：将加密双轨 fMP4 无损重组为标准 `moov` 前置渐进式 MP4，按 500ms 粒度切分并精确交错排列音视频 Chunk，内置 CC608 字幕修复，超 4GB 自动切换 `co64` 与多 `mdat`。
-- **ALAC 位级精准修复**：自动补全缺失的 3-bit `ID_END` 结束位；内置纯 Go ALAC 解码器逐帧巡检，自动捕获会触发 FFmpeg 解码器缺陷（`zmode == 1 && n == 65535`）或截断异常的帧，无损重写为通用 Escape 帧并回写 `maxFrameBytes`。
-- **歌词与官方翻译对齐**：支持 Apple Music 官方逐字 TTML（`syllable-lyrics`）与行级歌词多区域回退、Atmos `lyricOffset` 空间音频时间偏移校正、官方翻译动态规划（DP）逐字时间轴对齐、背景和声（`x-bg` / `CP：`）分离，以及可选外部歌词接口与本地/内嵌格式独立控制。
-- **附加元数据增强**：可选联动 Qobuz API 自动抓取专辑介绍（拼入 `©cmt` 注释）与高清 PDF Booklet，支持多尺寸封面与 `aod`/`mvod` CDN IP 劫持加速。
+- **桌面端 GUI（Electron）**：内置 Apple Music / Classical 网页浏览与国家区域切换，自动注入专辑/歌手/单曲/MV 下载按钮（Atmos 专辑自动追加红色 `Atmos` 按钮）与音质角标，支持曲目真实 ALAC 头检测（`[REAL]`）、底部可折叠进度任务栏、独立下载队列与一键编辑 `config.yaml`。
+- **高吞吐并发与零冗余 I/O**：媒体 CDN 强制 HTTP/1.1 真多连接并发并启用网络读缓冲；`GetInfoFromAdam` / `CheckM3U8` / `AudioPlaylist` 全链路内存缓存 + Singleflight 去重；音频分片接入 `sync.Pool` 复用，歌词早停并行抓取，封面与 Qobuz/动态封面异步化且单曲封面全程内存处理。
+- **音频容器规范（保留 fMP4 全局索引 + 去尾部 `mfra`）**：强制写入 Apple iTunes 标准 `M4A ` 品牌头，物理裁剪 `stsd` 样本条目内残留的 `free` 盒（确保各类播放器准确识别并显示 `24-bit / 96kHz` 等高解析度规格），移除所有分片级冗余盒子与尾部 `mfra`，重建 `mehd` 与预留余量的单一全局 `sidx` 索引，实现 HTTP Range 秒开与毫秒级精准 Seek。
+- **视频容器规范（纯 Go 去分片 + 500ms 音视频交错）**：下载 Worker 并发完成解密与 CC608 字幕修复并零拷贝写盘，去分片阶段按轨道分配独立预读缓冲，将加密双轨 fMP4 无损重组为标准 `moov` 前置渐进式 MP4，按 500ms 粒度切分并精确交错排列音视频 Chunk，超 4GB 自动切换 `co64` 与多 `mdat`。
+- **ALAC 位级精准修复**：自动补全缺失的 3-bit `ID_END` 结束位；内置轻量级纯 Go ALAC 校验器（`ValidatePacketStrict` 跳过 LPC 预测与立体声反混音以大幅降低 CPU 占用），精准捕获会触发 FFmpeg 解码器缺陷（`zmode == 1 && n == 65535`）或截断异常的帧，仅对异常帧执行解码并无损重写为通用 Escape 帧，同步回写 `maxFrameBytes`。
+- **歌词与官方翻译对齐**：支持 Apple Music 官方逐字 TTML（`syllable-lyrics`）与行级歌词多区域并发早停（命中翻译立即取消其余请求）、Atmos `lyricOffset` 空间音频时间偏移校正、官方翻译动态规划（DP）逐字时间轴对齐、背景和声（`x-bg` / `CP：`）分离，以及可选外部歌词接口与本地/内嵌格式独立控制。
+- **附加元数据增强**：可选联动 Qobuz API 自动抓取专辑介绍（拼入 `©cmt` 注释）与后台下载高清 PDF Booklet，支持多尺寸封面内存复用与 `aod`/`mvod` CDN IP 劫持加速。
 
 ---
 
@@ -27,23 +29,30 @@
 
 ```text
 .
-├── config.yaml                  # 全局配置文件
-├── rinha/                       # 常驻 Python Rinha 密钥离线派生 Worker
+├── config.yaml                   # 全局配置文件
+├── package.json                  # Electron 桌面端工程配置与 macOS / Windows 打包脚本
+├── main.js                       # Electron 主进程（窗口/队列管理、配置托管、Go 进程调度、真实 ALAC 音质检测）
+├── preload.js                    # Electron 预加载桥接脚本（暴露 window.desktopApp IPC）
+├── index.html                    # 桌面端底部悬浮任务栏（#taskbar）与独立队列窗口（#queue）视图
+├── renderer.js                   # 任务栏交互控制与实时单曲进度条渲染
+├── queue.js                      # 下载队列窗口逻辑
+├── injector.js                   # 网页注入脚本（下载按钮、音质角标、Ame 侧边栏、导航控件）
+├── rinha/                        # 按需惰性启动的 Python Rinha 密钥离线派生 Worker
 ├── internal/
-│   ├── api/                     # Apple Music Catalog / Station / Next-Tracks API
-│   ├── core/                    # 全局状态、CLI 参数、配置加载、共享 HTTP 客户端与 CDN 劫持
-│   ├── downloader/              # 核心下载调度（专辑/单曲/歌单/MV/电台、版权预检、账号容灾）
-│   ├── lyrics/                  # TTML 解析、Atmos 偏移校正、官方翻译 DP 逐字对齐、有效歌词过滤
-│   ├── media/                   # 音频流水线、CBCS/Lite 解密、ALAC 修复、纯 Go FLAC 编码、fMP4 全局 sidx
-│   ├── metadata/                # 封面下载与本地歌词落盘
-│   ├── mvmedia/                 # MV/电台 HLS 解析、纯 Go PlayReady/Widevine CDM、双轨混流、500ms 交错去分片
-│   ├── parser/                  # Apple Music 链接正则识别与 Master M3U8 音质筛选
-│   ├── qobuz/                   # Qobuz 专辑介绍与 PDF Booklet 抓取
-│   ├── structs/                 # API 响应与配置结构体定义
-│   ├── ui/                      # 多线程并发进度条（mpb/v8）与终端交互选曲表
-│   ├── utils/                   # 路径安全截断与通用工具
-│   └── wrapper/                 # HTTP Wrapper 客户端（多格式兼容、Singleflight 去重）与 Rinha 进程池
-└── main.go                      # 程序入口
+│   ├── api/                      # Apple Music Catalog / Station / Next-Tracks API（含 Singleflight 缓存）
+│   ├── core/                     # 全局状态、CLI 参数、配置加载、HTTP/1.1 共享媒体客户端与 CDN 劫持
+│   ├── downloader/               # 核心下载调度（专辑/单曲/歌单/MV/电台、版权预检、账号容灾）
+│   ├── lyrics/                   # TTML 解析、早停并发抓取、Atmos 偏移校正、官方翻译 DP 逐字对齐
+│   ├── media/                    # 音频流水线、CBCS/Lite 解密、轻量 ALAC 校验修复、并发 FLAC 转码、fMP4 全局 sidx
+│   ├── metadata/                 # 带超时封面抓取（内存直读/落盘）与本地歌词写入
+│   ├── mvmedia/                  # MV/电台 HLS 解析、纯 Go PlayReady/Widevine CDM、并发解密、500ms 交错去分片
+│   ├── parser/                   # Apple Music 链接正则识别与 Master M3U8 音质筛选
+│   ├── qobuz/                    # Qobuz 专辑介绍与 PDF Booklet 抓取
+│   ├── structs/                  # API 响应与配置结构体定义
+│   ├── ui/                       # 多线程并发进度条（mpb/v8）与终端交互选曲表
+│   ├── utils/                    # 路径安全截断与通用工具
+│   └── wrapper/                  # HTTP Wrapper 客户端（多格式兼容、Key/M3U8 Singleflight 缓存）与 Rinha 进程池
+└── main.go                       # Go 下载器入口
 ```
 
 ---
@@ -93,8 +102,8 @@
 2. 请求 Apple `webPlayback` 接口获取 Master M3U8（未配置 MUT 或直连失败时自动回退至 Wrapper `/webplayback`）。
 3. `SelectBestMVTracks` 按 `mv-max` 选择最高码率视频轨，按 `mv-audio-type`（`atmos` → `ac3` → `aac`）选择对应音轨。
 4. 音视频轨道并发初始化：拉取各自 Media Playlist、`init` 段并申请解密密钥；调用 `MuxInit` 合并双轨 `moov`（视频 `trackID=1`，音频 `trackID=100`）。
-5. 将音视频所有分片按 `Start` 时间戳合并排序，通过滑动窗口并发拉取（最高 10 线程），逐片完成解密、CC608 字幕修复与 `tfdt`/`mfhd`/`tfhd` 规范化后写入临时 fMP4。
-6. 调用纯 Go `DefragmentFile` 执行 **去分片 + 500ms 音视频交错 + `ilst` 元数据与封面注入**；若极端异常导致去分片失败，则自动回退写入带标签的 fMP4 以保证下载不丢失。
+5. 将音视频所有分片按 `Start` 时间戳合并排序，通过滑动窗口并发拉取（最高 10 线程，206 分片按 `Length` 预分配切片）；在下载 Worker 内并发完成解密与 CC608 字幕修复，写盘线程仅顺序执行 `tfdt`/`mfhd`/`tfhd` 规范化并零拷贝直写临时 fMP4。
+6. 调用纯 Go `DefragmentFile`（按轨道独立 `posReader` 预读，消除交错拷贝抖动）执行 **去分片 + 500ms 音视频交错 + `ilst` 元数据与封面注入**；若极端异常导致去分片失败，则自动回退写入带标签的 fMP4 以保证下载不丢失。
 
 ### 3. 电台（Station）下载流程
 
@@ -125,7 +134,7 @@
 4. 内存缓存，或自动调用该 Wrapper 的 `/token` 接口提取并缓存
 
 #### 常驻 Rinha Worker 进程池机制
-- 程序启动时异步调用 `Warmup`，预启动 8 个常驻 Python `rinha_worker.py` 子进程并提前加载白盒查找表（`_load_tables()`）。
+- 采用 **按需惰性预热** 策略：仅使用明文 Key 或 FairPlay Lite 模式时不拉起 Python 进程；首次命中密文 CKC 派生时异步预热 8 个常驻 `rinha_worker.py` 子进程并加载白盒查找表（`_load_tables()`）。
 - Worker 内部按 `device_id` 缓存 `KEY1`，后续派生无需重复计算身份密钥。
 - 单次调用超时 30 秒，若 Worker 异常退出或 JSON 错位，槽位自动销毁重建并重试。
 
@@ -133,6 +142,7 @@
 
 | 接口 | 方法 | 请求参数 / Body | 作用 |
 | :--- | :--- | :--- | :--- |
+| `/status` | `GET` | 无（Header 带 `Authorization: Bearer <token>`） | 配合 `-r` / `--r` 拉取兼容节点可用区域列表并自动写入 `config.yaml` |
 | `/token` | `GET` | 无 | 拉取账号 `music_token` (`media_user_token`/`mut`)、`device_id`、`storefront` 及可选 `developer_token` |
 | `/m3u8` | `GET` | `?adamId=<id>` | 获取设备端完整增强 M3U8（兼容 JSON `m3u8`/`url`/`hlsUrl`/`streamUrl` 或纯文本 URL） |
 | `/key` | `GET` | `?adamId=<id>&uri=<skdURI>` | 获取音频解密密钥（支持上述 3 种返回格式，兼容 `{"code":0,"data":...}` 包装或扁平 JSON） |
@@ -157,19 +167,19 @@
 
 1. **标准 iTunes M4A 容器头 (`ftyp`)**：
    - 强制重写为 `major_brand = "M4A "`（`minor_version = 1`），`compatible_brands = ["M4A ", "mp42", "isom", "iso5", "iso6"]`，确保 Apple 生态、Navidrome、mpv、FFmpeg 全平台识别。
-2. **去除加密标记与冗余盒**：
-   - 将 `pssh`、`sinf`、`senc`、`saiz`、`saio`、`sbgp/sgpd(seig/seam)` 原地覆写为 `free`，还原 `enca` 为原始编码（如 `alac` / `ec-3` / `mp4a`），合并重复的 `stsd` 项并将 `tfhd` 的 `sample_description_index` 统一归 `1`。
+2. **去除加密标记并物理裁剪 `stsd` 残留 `free`**：
+   - 将 `pssh`、`sinf`、`senc`、`saiz`、`saio`、`sbgp/sgpd(seig/seam)` 原地覆写为 `free`，还原 `enca` 为原始编码（如 `alac` / `ec-3` / `mp4a`）；在 `InjectMP4Tags` 阶段进一步**物理裁剪 `stsd` 样本条目内残留的 `free` 盒**并同步扣减各级父盒长度，确保播放器稳定解析内层 `alac` Magic Cookie（正确显示 `24-bit / 96kHz`、`192kHz` 等高解析度信息），同时支持去 `free` 后合并重复 `stsd` 条目并将 `tfhd` 的 `sample_description_index` 统一归 `1`。
 3. **剔除分片冗余盒与尾部 `mfra`**：
    - 流式写盘阶段主动丢弃每个分片中的 `styp`、局部 `sidx`、**尾部 `mfra`**、`free`、`prft`、`emsg`。去除尾部 `mfra` 后，播放器与流媒体服务端不再需要额外发一次文件末尾 HTTP Range 请求即可完成初始化。
 4. **重建全局单一 `sidx` 索引 + 精确时长回写**：
-   - 在 `mvex` 中补全 64-bit `mehd` 盒子；紧接 `moov` 之后预留精确大小的 `sidx` 槽位（`40 + 12 × 分片数` 字节，初始以 `free` 占位）。
+   - 在 `mvex` 中补全 64-bit `mehd` 盒子；紧接 `moov` 之后预留含 32 个安全余量的 `sidx` 槽位（`40 + 12 × (分片数 + 32)` 字节，初始以 `free` 占位），几乎彻底避免整文件二次重写。
    - 每个 `moof + mdat` 落盘前通过 `NormalizeAndIndexMoofMdat` 重写连续递增的 `mfhd` 序号、连续单调的 `tfdt` 解码时间戳及准确的 `base_data_offset` / `data_offset`，并记录精确分片字节长度与时长。
    - 全部写入完成后：
      - 原地回写 `mvhd`、`mehd`、`tkhd`、`mdhd` 四处精确总时长；
-     - 在 `moov` 后原地写入 64-bit Version 1 全局 `sidx`（所有分片标记 `SAP Type 1`）；若实际分片数超出预留槽位，自动触发无损重写并同步修正所有 `moof` 偏移。
+     - 在 `moov` 后原地写入 64-bit Version 1 全局 `sidx`（所有分片标记 `SAP Type 1`，剩余空间原地填充 `free`）；若极端情况下实际分片数仍超出预留槽位，自动触发无损重写并同步修正所有 `moof` 偏移。
 5. **ALAC 帧级位精确修复**：
    - 原地修复缺失的 3-bit `ID_END` 结束标记与尾随填充位；
-   - 通过内置纯 Go ALAC 解码器逐帧校验，精准拦截会触发 FFmpeg 溢出钳位差异（`zmode == 1 && n == 65535`）或截断异常的帧，无损重编码为标准 Escape ALAC 帧，并自动同步修正 `trun` 样本大小、`mdat` 长度与 `alac` Cookie 中的 `maxFrameBytes`。
+   - 使用轻量级 `ValidatePacketStrict` 跳过 LPC 预测与立体声反混音进行高速逐帧巡检，仅在拦截到触发 FFmpeg 溢出钳位差异（`zmode == 1 && n == 65535`）或截断异常的帧时才执行完整解码并无损重编码为标准 Escape ALAC 帧，自动同步修正 `trun` 样本大小、`mdat` 长度与 `alac` Cookie 中的 `maxFrameBytes`。
 
 ### 2. 视频（MV）：纯 Go 去分片 + 500ms 音视频交错
 
@@ -179,14 +189,14 @@ MV 解密混流完成后，经由 `internal/mvmedia/defrag.go` 转换为标准�
    - 移除 `mvex`，`ftyp` 设为 `isom` / `iso4`，按 `ftyp → moov → mdat` 顺序输出，元数据与完整索引表（`stts`、`ctts` v1、`stsc`、`stsz`、`stss`、`stco`/`co64`、`edts`/`elst`）全部前置。
 2. **500ms 音视频精确交错（Interleaving）**：
    - `defragSplitChunksForInterleave` 按各轨道自身 `timescale` 将原始长分片切分为每块不超过 `500ms` 的子 Chunk。
-   - `defragWriteOrder` 使用 128 位整数交叉乘法（`bits.Mul64`）按精确时间轴全局交错排序视频与音频 Chunk，写入物理连续的 `mdat`，大幅降低本地与远程流式播放时的缓冲区跨度与音画卡顿。
+   - `defragWriteOrder` 使用 128 位整数交叉乘法（`bits.Mul64`）按精确时间轴全局交错排序视频与音频 Chunk；写盘阶段为音视频轨道各自维护独立 1MB `posReader` 预读缓冲，消除跨轨跳转导致的磁盘读缓存失效，显著降低本地与远程流式播放时的起播延迟与卡顿。
 3. **大文件安全支持**：
    - 当偏移量超过 `stco` 安全上限自动切换 64-bit `co64`；单 `mdat` 负载严格限制在 2GB 以内，超长高码率 4K 视频自动无缝拆分为多个 `mdat`。
 
 ### 3. 本地纯 Go ALAC → FLAC 流式转码
 
 开启 `alac-to-flac: true` 时（仅对 ALAC 生效，Atmos 与 AAC 自动保持 `.m4a`）：
-- 逐片解密后直接解码 ALAC PCM，不落地中间文件。
+- 下载 Worker 并发完成解密与 ALAC → PCM 解码，写盘线程按序编码 FLAC 并零额外拷贝直写磁盘，不落地中间文件。
 - 立体声（≤24-bit）逐帧评估 Independent / Left-Side / Right-Side / Mid-Side 四种声道相关性，并结合 0~4 阶 Fixed 预测器与自适应 Rice 编码（支持 16 分区）选取最优比特率方案。
 - 自动写入完整 Vorbis Comment（含 `LYRICS`、`ISRC`、`UPC`、`LABEL`、`AUDIOLOCALE`、`ITUNESADVISORY` 等）与封面 `PICTURE` 块，流结束后原地回写精确的音频 PCM MD5 与 `STREAMINFO`。
 
@@ -247,7 +257,7 @@ MV 解密混流完成后，经由 `internal/mvmedia/defrag.go` 转换为标准�
 | 配置项 | 类型 | 默认值 / 示例 | 详细说明 |
 | :--- | :--- | :--- | :--- |
 | `chunk_downloadthreads` | `int` | `8` | 单首曲目/单个 MV 的分片并发下载线程数（音频上限 12，MV 上限 10，建议 `4~12`） |
-| `NetworkReadBufferKB` | `int` | `4096` | 网络读取缓冲大小（KB，未配置时默认 `4096`） |
+| `NetworkReadBufferKB` | `int` | `4096` | HTTP/1.1 媒体客户端单连接读缓冲大小（KB，实际生效上限为 `256KB` 以平衡高并发内存占用） |
 | `BufferSizeKB` | `int` | `4096` | 写盘 `bufio.Writer` 缓冲大小（KB，音频模式最小 `256`、上限 `8192`，未配置时默认 `4096`） |
 | `aac_downloadthreads` | `int` | `8` | 专辑为 AAC 音质时的并行下载曲目数 |
 | `lossless_downloadthreads` | `int` | `8` | 专辑为标准 Lossless 音质时的并行下载曲目数 |
@@ -376,10 +386,44 @@ python3 rinha/rinha_worker.py --self-test
 ./amdl "https://music.apple.com/us/station/..."
 ./amdl --all-album "https://music.apple.com/us/artist/..."
 ```
+
+## 桌面端 GUI（Electron）
+
+项目内置基于 Electron 的桌面端应用（`apple-music-desktop`），内嵌官方 Apple Music / Apple Music Classical 网页并直接调度本地 Go 下载器（`--json-output`）完成下载与进度渲染。
+
+### UI 核心功能
+- **双服务与国家区域切换**：底部任务栏支持输入任意国家区域代码（默认 `cn`）回车即时切换，并提供 `Music` / `Classical` 一键切换按钮；主窗口 Logo 旁自动注入「后退 / 前进 / 刷新」导航控件。
+- **网页原生注入下载按钮**：
+  - **专辑页**：自动注入主下载按钮，并展示专辑音质角标（`AAC` / `Lossless` / `Hi-Res` / `Atmos` / `Master` / `Spatial`）；检测到含 Atmos 轨时自动追加红色 `Atmos` 专属下载按钮。
+  - **歌手 / 单曲 / 卡片 / MV**：支持歌手页一键全专辑下载（`--all-album`）、曲目列表单曲下载（`--song`），以及首页/列表封面与 MV 悬浮快捷下载按钮。
+- **Ame 侧边栏与真无损检测**：进入专辑页时在左侧边栏注入 `Search Covers`、`Seed MusicBrainz` 与 **`检查曲目音质`**；点击后自动拉取每首曲目首段 16KB 校验真实 ALAC 头，在曲目行内展示全部音质规格及真实校验标记（`[REAL]`，内置 1 分钟防频控冷却）。
+- **底部悬浮任务栏与独立下载队列**：
+  - 支持直接粘贴任意 Apple Music URL 回车下载，任务自动去重排队；
+  - 有任务运行时自动展开显示专辑完成数及单曲实时进度条（按解密中 / 下载中 / 已完成自动分组置顶排序），全部结束后自动折叠；
+  - 支持打开独立「下载队列」窗口管理待下载任务，点击取消时自动终止对应 Go 进程组（Windows `taskkill /T`，macOS/Linux `SIGKILL`）。
+- **配置文件自动托管**：启动时优先读取程序同目录的 `config.yaml`，不存在时回退至系统 `userData` 目录并从模板自动初始化；点击任务栏 `Config` 按钮可直接调用系统默认编辑器打开。
+
+### 桌面端运行与打包
+
+```bash
+# 安装 Electron 依赖
+npm install
+
+# 开发模式启动（直接调用 go run main.go）
+npm start
+
+# 打包 macOS
+npm run build:mac
+
+# 打包 Windows (x64 NSIS 安装包)
+npm run build:win
+```
+
 ## Hiro 与管理器
 ```bash
 # Hiro 项目
 https://github.com/SyngUp/Hiro
+
 # Hiro 管理器
 https://github.com/sky8282/Hiro-manager
 ```

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fatih/color"
@@ -283,7 +284,70 @@ func GetMeta(albumId string, account *structs.Account, storefront string) (*stru
 	return obj, nil
 }
 
+type songInfoCall struct {
+	done chan struct{}
+	data *structs.SongData
+	err  error
+}
+
+var (
+	songInfoCacheMu  sync.RWMutex
+	songInfoCache    = make(map[string]structs.SongData)
+	songInfoFlightMu sync.Mutex
+	songInfoInflight = make(map[string]*songInfoCall)
+)
+
 func GetInfoFromAdam(adamId string, account *structs.Account, storefront string) (*structs.SongData, error) {
+	sf := strings.ToLower(strings.TrimSpace(storefront))
+	id := strings.TrimSpace(adamId)
+	cacheKey := sf + "|" + id + "|" + strings.TrimSpace(core.Config.Language)
+
+	songInfoCacheMu.RLock()
+	if cached, ok := songInfoCache[cacheKey]; ok {
+		songInfoCacheMu.RUnlock()
+		cp := cached
+		return &cp, nil
+	}
+	songInfoCacheMu.RUnlock()
+
+	songInfoFlightMu.Lock()
+	if call, ok := songInfoInflight[cacheKey]; ok {
+		songInfoFlightMu.Unlock()
+		<-call.done
+		if call.err != nil || call.data == nil {
+			return nil, call.err
+		}
+		cp := *call.data
+		return &cp, nil
+	}
+	call := &songInfoCall{done: make(chan struct{})}
+	songInfoInflight[cacheKey] = call
+	songInfoFlightMu.Unlock()
+
+	defer func() {
+		songInfoFlightMu.Lock()
+		delete(songInfoInflight, cacheKey)
+		songInfoFlightMu.Unlock()
+		close(call.done)
+	}()
+
+	data, err := fetchSongInfoFromAdam(id, sf)
+	if err == nil && data != nil {
+		songInfoCacheMu.Lock()
+		if len(songInfoCache) > 4000 {
+			songInfoCache = make(map[string]structs.SongData)
+		}
+		songInfoCache[cacheKey] = *data
+		songInfoCacheMu.Unlock()
+		call.data = data
+		cp := *data
+		return &cp, nil
+	}
+	call.err = err
+	return nil, err
+}
+
+func fetchSongInfoFromAdam(adamId string, storefront string) (*structs.SongData, error) {
 	request, err := http.NewRequest("GET", fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/songs/%s", storefront, adamId), nil)
 	if err != nil {
 		return nil, err
@@ -315,7 +379,8 @@ func GetInfoFromAdam(adamId string, account *structs.Account, storefront string)
 
 	for _, d := range obj.Data {
 		if d.ID == adamId {
-			return &d, nil
+			cp := d
+			return &cp, nil
 		}
 	}
 	return nil, nil

@@ -473,17 +473,18 @@ func FetchMediaResource(ctx context.Context, client *http.Client, res MediaResou
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("media HTTP %d", resp.StatusCode)
 	}
-	if res.Range != nil && resp.StatusCode != http.StatusPartialContent {
-		return nil, errors.New("CDN did not honor the byte range")
+	if res.Range != nil {
+		if resp.StatusCode != http.StatusPartialContent {
+			return nil, errors.New("CDN did not honor the byte range")
+		}
+		data := make([]byte, res.Range.Length)
+		n, err := io.ReadFull(resp.Body, data)
+		if err != nil {
+			return nil, fmt.Errorf("truncated media range: got %d, want %d (%w)", n, res.Range.Length, err)
+		}
+		return data, nil
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if res.Range != nil && int64(len(data)) != res.Range.Length {
-		return nil, fmt.Errorf("truncated media range: got %d, want %d", len(data), res.Range.Length)
-	}
-	return data, nil
+	return io.ReadAll(resp.Body)
 }
 
 func ExtractKIDHexFromSKD(skdURI string) string {

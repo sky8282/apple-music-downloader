@@ -282,17 +282,65 @@ func CoalesceAudioPieces(pl *AudioPlaylist) []AudioPiece {
 }
 
 type AudioDownloadOptions struct {
-	AdamID      string
-	M3U8URL     string
-	OutputPath  string
-	AlacToFlac  bool
-	Metadata    MP4Metadata
-	CoverBytes  []byte
-	Concurrency int
-	BufferKB    int
-	HTTPClient  *http.Client
-	KeyResolver KeyResolver
-	Progress    chan<- ProgressUpdate
+	AdamID         string
+	M3U8URL        string
+	OutputPath     string
+	AlacToFlac     bool
+	Metadata       MP4Metadata
+	CoverBytes     []byte
+	Concurrency    int
+	BufferKB       int
+	HTTPClient     *http.Client
+	KeyResolver    KeyResolver
+	Progress       chan<- ProgressUpdate
+	LyricsProvider func() string
+}
+
+type playlistInflight struct {
+	done chan struct{}
+	pl   *AudioPlaylist
+	err  error
+}
+
+var (
+	playlistCacheMu     sync.RWMutex
+	playlistCache       = make(map[string]*AudioPlaylist)
+	playlistFlightMu    sync.Mutex
+	playlistInflightMap = make(map[string]*playlistInflight)
+
+	audioBufPool2M = sync.Pool{
+		New: func() any {
+			b := make([]byte, 2*1024*1024)
+			return &b
+		},
+	}
+	audioBufPool4M = sync.Pool{
+		New: func() any {
+			b := make([]byte, 4*1024*1024)
+			return &b
+		},
+	}
+)
+
+func acquireAudioRangeBuf(n int) ([]byte, *sync.Pool, *[]byte) {
+	if n <= 0 {
+		return nil, nil, nil
+	}
+	if n <= 2*1024*1024 {
+		p := audioBufPool2M.Get().(*[]byte)
+		return (*p)[:n], &audioBufPool2M, p
+	}
+	if n <= 4*1024*1024 {
+		p := audioBufPool4M.Get().(*[]byte)
+		return (*p)[:n], &audioBufPool4M, p
+	}
+	return make([]byte, n), nil, nil
+}
+
+func releaseAudioRangeBuf(pool *sync.Pool, holder *[]byte) {
+	if pool != nil && holder != nil {
+		pool.Put(holder)
+	}
 }
 
 type AudioDownloadResult struct {
@@ -302,7 +350,7 @@ type AudioDownloadResult struct {
 	AlacRepaired int
 }
 
-func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece AudioPiece, netBytes *atomic.Int64) ([]byte, error) {
+func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece AudioPiece, netBytes *atomic.Int64) ([]byte, *sync.Pool, *[]byte, error) {
 	var wantLen int64 = -1
 	if piece.HasRange {
 		wantLen = piece.End - piece.Start + 1
@@ -310,11 +358,11 @@ func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece Au
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, nil, ctx.Err()
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, piece.URL, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		if piece.HasRange {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", piece.Start, piece.End))
@@ -323,19 +371,19 @@ func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece Au
 		if err != nil {
 			lastErr = err
 		} else {
-			var data []byte
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				if wantLen > 0 && resp.StatusCode == http.StatusPartialContent {
-					data = make([]byte, wantLen)
+					data, bp, bh := acquireAudioRangeBuf(int(wantLen))
 					n, rErr := io.ReadFull(resp.Body, data)
+					resp.Body.Close()
 					if rErr == nil {
 						netBytes.Add(int64(n))
-						resp.Body.Close()
-						return data, nil
+						return data, bp, bh, nil
 					}
+					releaseAudioRangeBuf(bp, bh)
 					lastErr = fmt.Errorf("分片长度不足: got %d want %d (%v)", n, wantLen, rErr)
 				} else {
-					data, err = io.ReadAll(resp.Body)
+					data, err := io.ReadAll(resp.Body)
 					resp.Body.Close()
 					if err != nil {
 						lastErr = err
@@ -349,7 +397,7 @@ func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece Au
 						if wantLen > 0 && int64(len(data)) != wantLen {
 							lastErr = fmt.Errorf("分片长度异常: got %d want %d", len(data), wantLen)
 						} else {
-							return data, nil
+							return data, nil, nil, nil
 						}
 					}
 				}
@@ -363,34 +411,79 @@ func fetchAudioPieceWithRetry(ctx context.Context, client *http.Client, piece Au
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, nil, nil, ctx.Err()
 			}
 		}
 	}
-	return nil, lastErr
+	return nil, nil, nil, lastErr
 }
 
 func FetchAudioPlaylist(ctx context.Context, client *http.Client, m3u8URL, adamID string) (*AudioPlaylist, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
 	}
+	cacheKey := m3u8URL + "|" + strings.TrimSpace(adamID)
+
+	playlistCacheMu.RLock()
+	if cached, ok := playlistCache[cacheKey]; ok {
+		playlistCacheMu.RUnlock()
+		return cached, nil
+	}
+	playlistCacheMu.RUnlock()
+
+	playlistFlightMu.Lock()
+	if call, ok := playlistInflightMap[cacheKey]; ok {
+		playlistFlightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.pl, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &playlistInflight{done: make(chan struct{})}
+	playlistInflightMap[cacheKey] = call
+	playlistFlightMu.Unlock()
+
+	defer func() {
+		playlistFlightMu.Lock()
+		delete(playlistInflightMap, cacheKey)
+		playlistFlightMu.Unlock()
+		close(call.done)
+	}()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m3u8URL, nil)
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求音频 M3U8 失败: %w", err)
+		call.err = fmt.Errorf("请求音频 M3U8 失败: %w", err)
+		return nil, call.err
 	}
 	m3u8Bytes, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("音频 M3U8 HTTP %d", resp.StatusCode)
+		call.err = fmt.Errorf("音频 M3U8 HTTP %d", resp.StatusCode)
+		return nil, call.err
 	}
-	return ParseAudioPlaylist(string(m3u8Bytes), resp.Request.URL.String(), adamID)
+	pl, err := ParseAudioPlaylist(string(m3u8Bytes), resp.Request.URL.String(), adamID)
+	if err == nil && pl != nil {
+		playlistCacheMu.Lock()
+		if len(playlistCache) > 2000 {
+			playlistCache = make(map[string]*AudioPlaylist)
+		}
+		playlistCache[cacheKey] = pl
+		playlistCacheMu.Unlock()
+	}
+	call.pl = pl
+	call.err = err
+	return pl, err
 }
 
 func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioDownloadResult, error) {
@@ -420,6 +513,8 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 
 	var (
 		initRaw       []byte
+		initBP        *sync.Pool
+		initBH        *[]byte
 		fixedKey      []byte
 		fixedIV       []byte
 		fixedLite     *LiteTemplate
@@ -479,7 +574,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	prepWg.Add(1)
 	go func() {
 		defer prepWg.Done()
-		initRaw, initErr = fetchAudioPieceWithRetry(ctx, client, pieces[0], &netBytes)
+		initRaw, initBP, initBH, initErr = fetchAudioPieceWithRetry(ctx, client, pieces[0], &netBytes)
 	}()
 	if needFixedKey {
 		prepWg.Add(1)
@@ -519,6 +614,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	}
 	prepWg.Wait()
 
+	defer releaseAudioRangeBuf(initBP, initBH)
 	if initErr != nil {
 		return nil, fmt.Errorf("下载音频 init 段失败: %w", initErr)
 	}
@@ -600,6 +696,12 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 		sidxReserveSize int
 	)
 
+	if opts.LyricsProvider != nil {
+		if lyr := opts.LyricsProvider(); lyr != "" {
+			opts.Metadata.Lyrics = lyr
+		}
+	}
+
 	if isFlacMode {
 		flacEnc, err = NewFlacStreamEncoder(alacCfg.MagicCookie, opts.Metadata, opts.CoverBytes)
 		if err != nil {
@@ -627,7 +729,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 
 		if enableFmp4Index {
 			sidxSlotOffset = bytesWritten
-			sidxReserveSize = 40 + 12*len(pl.Segments)
+			sidxReserveSize = 40 + 12*(len(pl.Segments)+32)
 			if _, err := bw.Write(BuildFreeBox(sidxReserveSize)); err != nil {
 				return nil, err
 			}
@@ -662,6 +764,9 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 
 	type processedPiece struct {
 		data          []byte
+		bufPool       *sync.Pool
+		bufHolder     *[]byte
+		decodedFlac   *DecodedAlacFragment
 		delta         int64
 		maxRepairedSz uint32
 	}
@@ -695,7 +800,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 			defer workerWg.Done()
 			var alacDec *AlacDecoder
 			var alacPCM []int32
-			if !isFlacMode && hasAlac {
+			if hasAlac {
 				if d, err := NewAlacDecoder(alacCfg.MagicCookie); err == nil {
 					alacDec = d
 					alacPCM = make([]int32, int(d.FrameLength)*d.Channels)
@@ -719,7 +824,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 				winMu.Unlock()
 
 				piece := pieces[idx]
-				raw, err := fetchAudioPieceWithRetry(pipeCtx, client, piece, &netBytes)
+				raw, bp, bh, err := fetchAudioPieceWithRetry(pipeCtx, client, piece, &netBytes)
 				if err != nil {
 					setErr(fmt.Errorf("下载分片 %d 失败: %w", idx, err))
 					return
@@ -750,14 +855,37 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 					decErr = DecryptFragmentInPlace(raw, k, iv, cBlocks, sBlocks, fragDelta, fragForceSDI, protInfo)
 				}
 				if decErr != nil {
+					releaseAudioRangeBuf(bp, bh)
 					setErr(fmt.Errorf("解密分片 %d 失败: %w", idx, decErr))
 					return
 				}
+
+				rawLen := len(raw)
+				if isFlacMode && alacDec != nil {
+					decoded := DecodeAlacFragmentToPCM(raw, alacDec, alacCfg, alacPCM)
+					releaseAudioRangeBuf(bp, bh)
+					doneBytes.Add(int64(rawLen))
+					sendProgress("download", false)
+
+					winMu.Lock()
+					readyMap[idx] = processedPiece{
+						decodedFlac: decoded,
+					}
+					winCond.Broadcast()
+					winMu.Unlock()
+					continue
+				}
+
 				var fragExtraDelta int64
 				var maxRepairedSz uint32
 				if !isFlacMode && hasAlac {
+					origRaw := raw
 					var n int
 					raw, fragExtraDelta, n, maxRepairedSz = RepairAlacFragment(raw, alacCfg, alacDec, alacPCM)
+					if len(raw) == 0 || len(origRaw) == 0 || &raw[0] != &origRaw[0] {
+						releaseAudioRangeBuf(bp, bh)
+						bp, bh = nil, nil
+					}
 					if n > 0 {
 						repairedN.Add(int64(n))
 					}
@@ -769,6 +897,8 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 				winMu.Lock()
 				readyMap[idx] = processedPiece{
 					data:          raw,
+					bufPool:       bp,
+					bufHolder:     bh,
 					delta:         fragExtraDelta,
 					maxRepairedSz: maxRepairedSz,
 				}
@@ -802,7 +932,14 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 				winMu.Unlock()
 
 				if isFlacMode {
-					flacBytes, err := flacEnc.TranscodeFragment(item.data)
+					var flacBytes []byte
+					var err error
+					if item.decodedFlac != nil {
+						flacBytes, err = flacEnc.EncodeDecodedFragment(item.decodedFlac)
+					} else {
+						flacBytes, err = flacEnc.TranscodeFragment(item.data)
+					}
+					releaseAudioRangeBuf(item.bufPool, item.bufHolder)
 					if err != nil {
 						setErr(fmt.Errorf("分片 %d 转码 FLAC 失败: %w", curIdx, err))
 						break
@@ -917,6 +1054,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 						copy(cp, pendingMoofBuf)
 						pendingMoofBuf = cp
 					}
+					releaseAudioRangeBuf(item.bufPool, item.bufHolder)
 					extraDelta += item.delta
 					if item.maxRepairedSz > maxRepairedPkt {
 						maxRepairedPkt = item.maxRepairedSz
@@ -925,11 +1063,14 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 					if extraDelta != 0 {
 						ShiftFragmentBaseOffsetsInPlace(item.data, extraDelta)
 					}
-					if _, err := bw.Write(item.data); err != nil {
-						setErr(err)
+					_, writeErr := bw.Write(item.data)
+					dataLen := int64(len(item.data))
+					releaseAudioRangeBuf(item.bufPool, item.bufHolder)
+					if writeErr != nil {
+						setErr(writeErr)
 						break
 					}
-					bytesWritten += int64(len(item.data))
+					bytesWritten += dataLen
 					extraDelta += item.delta
 					if item.maxRepairedSz > maxRepairedPkt {
 						maxRepairedPkt = item.maxRepairedSz
@@ -949,6 +1090,10 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 	}
 
 	workerWg.Wait()
+	for k, item := range readyMap {
+		releaseAudioRangeBuf(item.bufPool, item.bufHolder)
+		delete(readyMap, k)
+	}
 
 	if firstErr != nil {
 		return nil, firstErr

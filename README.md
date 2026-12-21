@@ -27,22 +27,29 @@ A high-performance Apple Music all-media downloader with zero heavy external dep
 ```text
 .
 ├── config.yaml                  # Global configuration file
-├── rinha/                       # Persistent Python Rinha offline key derivation worker
+├── package.json                 # Electron desktop project config & macOS / Windows build scripts
+├── main.js                      # Electron main process (windows/queue, config management, Go runner, real ALAC inspector)
+├── preload.js                   # Electron preload bridge (exposes window.desktopApp IPC)
+├── index.html                   # Floating taskbar (#taskbar) and standalone queue window (#queue) UI
+├── renderer.js                  # Taskbar interaction controller & real-time per-track progress renderer
+├── queue.js                     # Download queue window script
+├── injector.js                  # Web page injector (download buttons, quality badges, Ame sidebar, nav controls)
+├── rinha/                       # Lazy on-demand Python Rinha offline key derivation worker
 ├── internal/
-│   ├── api/                     # Apple Music Catalog / Station / Next-Tracks API
-│   ├── core/                    # Global state, CLI flags, config loader, shared HTTP client & CDN override
+│   ├── api/                     # Apple Music Catalog / Station / Next-Tracks API (with singleflight cache)
+│   ├── core/                    # Global state, CLI flags, config loader, HTTP/1.1 shared media client & CDN override
 │   ├── downloader/              # Core download orchestration (album/song/playlist/MV/station, pre-check, failover)
-│   ├── lyrics/                  # TTML parsing, Atmos offset correction, DP translation alignment & validation
-│   ├── media/                   # Audio pipeline, CBCS/Lite decryption, ALAC repair, pure-Go FLAC encoder, fMP4 global sidx
-│   ├── metadata/                # Cover downloading & local lyrics writing
-│   ├── mvmedia/                 # MV/Station HLS parsing, pure-Go PlayReady/Widevine CDM, muxing & 500ms interleaved defragmentation
+│   ├── lyrics/                  # TTML parsing, early-exit parallel fetch, Atmos offset correction & DP alignment
+│   ├── media/                   # Audio pipeline, CBCS/Lite decryption, fast ALAC repair, concurrent FLAC decode, fMP4 sidx
+│   ├── metadata/                # Timeout-protected artwork fetcher (in-memory/disk) & local lyrics writer
+│   ├── mvmedia/                 # MV/Station HLS parsing, pure-Go PlayReady/Widevine CDM, worker decryption & 500ms defrag
 │   ├── parser/                  # Apple Music URL regex recognition & Master M3U8 quality filtering
 │   ├── qobuz/                   # Qobuz album description & PDF Booklet fetching
 │   ├── structs/                 # API response & configuration struct definitions
 │   ├── ui/                      # Multi-threaded progress bars (mpb/v8) & interactive terminal track selector
 │   ├── utils/                   # Safe path truncation & common helper utilities
-│   └── wrapper/                 # HTTP Wrapper client (multi-format compatible, singleflight dedup) & Rinha process pool
-└── main.go                      # Application entry point
+│   └── wrapper/                 # HTTP Wrapper client (multi-format, Key/M3U8 singleflight cache) & Rinha process pool
+└── main.go                      # Go downloader entry point
 ```
 
 ---
@@ -92,8 +99,8 @@ Multi-Threaded Semaphore Scheduling (independent hires / lossless / aac concurre
 2. Requests Apple's `webPlayback` API for the Master M3U8 (automatically falls back to Wrapper `/webplayback` if MUT is unset or direct requests fail).
 3. `SelectBestMVTracks` selects the highest-bitrate video track within `mv-max` and the preferred audio track based on `mv-audio-type` (`atmos` → `ac3` → `aac`).
 4. Concurrently initializes audio and video tracks: fetches each Media Playlist, `init` segment, and decryption key, then merges dual-track `moov` boxes via `MuxInit` (video `trackID=1`, audio `trackID=100`).
-5. Merges and sorts all audio/video segments by `Start` timestamp, downloads via sliding window (up to 10 threads), decrypts each fragment, repairs CC608 captions, normalizes `tfdt`/`mfhd`/`tfhd`, and writes to a temporary fMP4 file.
-6. Runs pure-Go `DefragmentFile` for **defragmentation + 500ms audio-video interleaving + `ilst` metadata and cover injection**; if an extreme edge case causes defragmentation to fail, it automatically falls back to writing a tagged fMP4 so the download is not lost.
+5. Merges and sorts all audio/video segments by `Start` timestamp, downloads via sliding window (up to 10 threads with pre-allocated buffers for 206 byte-ranges), performs decryption and CC608 caption repair concurrently inside download workers, and writes normalized `tfdt`/`mfhd`/`tfhd` fragments zero-copy to a temporary fMP4 file.
+6. Runs pure-Go `DefragmentFile` (with per-track independent `posReader` read-ahead buffers to avoid seek thrashing) for **defragmentation + 500ms audio-video interleaving + `ilst` metadata and cover injection**; if an extreme edge case causes defragmentation to fail, it automatically falls back to writing a tagged fMP4 so the download is not lost.
 
 ### 3. Station Download Workflow
 
@@ -124,7 +131,7 @@ All audio key requests are routed through `internal/wrapper.Client` with **singl
 4. In-memory cache, or automatic extraction and caching from the Wrapper's `/token` endpoint
 
 #### Persistent Rinha Worker Process Pool Mechanism
-- Calls `Warmup` asynchronously at startup to pre-spawn 8 persistent Python `rinha_worker.py` subprocesses and preload white-box lookup tables (`_load_tables()`).
+- Uses **lazy on-demand warmup**: spawns zero Python processes when using plaintext Key or FairPlay Lite backends; asynchronously warms up 8 persistent `rinha_worker.py` subprocesses and preloads white-box lookup tables (`_load_tables()`) on the first encrypted CKC derivation request.
 - Caches derived `KEY1` per `device_id` inside each worker to avoid redundant identity key derivation.
 - Enforces a 30-second per-request timeout; if a worker exits unexpectedly or returns a mismatched JSON ID, the slot is automatically killed, respawned, and retried.
 
@@ -132,6 +139,7 @@ All audio key requests are routed through `internal/wrapper.Client` with **singl
 
 | Endpoint | Method | Query / Body | Purpose |
 | :--- | :--- | :--- | :--- |
+| `/status` | `GET` | None (`Authorization: Bearer <token>`) | Used by `-r` / `--r` to fetch available storefronts (`data.regions`) and append them into `config.yaml` |
 | `/token` | `GET` | None | Fetches `music_token` (`media_user_token`/`mut`), `device_id`, `storefront`, and optional `developer_token` |
 | `/m3u8` | `GET` | `?adamId=<id>` | Fetches device-side full enhanced M3U8 (supports JSON `m3u8`/`url`/`hlsUrl`/`streamUrl` or plain-text URL) |
 | `/key` | `GET` | `?adamId=<id>&uri=<skdURI>` | Fetches audio decryption keys (supports all 3 formats above; compatible with `{"code":0,"data":...}` wrappers or flat JSON) |
@@ -156,19 +164,19 @@ After downloading encrypted streams, `.m4a` files (ALAC / Atmos / AAC) undergo s
 
 1. **Standard iTunes M4A Container Header (`ftyp`)**:
    - Forcefully rewrites `major_brand = "M4A "` (`minor_version = 1`) and `compatible_brands = ["M4A ", "mp42", "isom", "iso5", "iso6"]`, ensuring full compatibility across the Apple ecosystem, Navidrome, mpv, and FFmpeg.
-2. **Encryption Marker & Redundant Box Removal**:
-   - Overwrites `pssh`, `sinf`, `senc`, `saiz`, `saio`, and `sbgp`/`sgpd` (`seig`/`seam`) boxes to `free` in-place, restores `enca` to the original codec (`alac` / `ec-3` / `mp4a`), deduplicates `stsd` entries, and normalizes `tfhd` `sample_description_index` to `1`.
+2. **Encryption Stripping & Physical `stsd` `free` Box Removal**:
+   - Overwrites `pssh`, `sinf`, `senc`, `saiz`, `saio`, and `sbgp`/`sgpd` (`seig`/`seam`) boxes to `free` in-place and restores `enca` to the original codec (`alac` / `ec-3` / `mp4a`). During `InjectMP4Tags`, **physically removes residual `free` boxes inside `stsd` sample entries** and updates parent box sizes so players reliably read the inner `alac` Magic Cookie (accurately displaying `24-bit / 96kHz`, `192kHz`, etc.), while deduplicating `stsd` entries post-strip and normalizing `tfhd` `sample_description_index` to `1`.
 3. **Fragment Cleanup & Trailing `mfra` Removal**:
    - Actively drops per-fragment `styp`, local `sidx`, **trailing `mfra`**, `free`, `prft`, and `emsg` during streaming writes. Removing trailing `mfra` eliminates the need for players and media servers to issue an extra end-of-file HTTP Range request during initialization.
 4. **Global Single `sidx` Index & Exact Duration Patching**:
-   - Inserts a 64-bit `mehd` box inside `mvex` and reserves an exact `sidx` slot (`40 + 12 × segment_count` bytes, initially padded with `free`) immediately following `moov`.
+   - Inserts a 64-bit `mehd` box inside `mvex` and reserves a headroom-buffered `sidx` slot (`40 + 12 × (segment_count + 32)` bytes, initially padded with `free`) immediately following `moov`, virtually eliminating full-file secondary rewrites.
    - Before writing each `moof + mdat`, `NormalizeAndIndexMoofMdat` rewrites monotonically increasing `mfhd` sequence numbers, contiguous `tfdt` decode timestamps, and accurate `base_data_offset` / `data_offset`, recording exact fragment byte sizes and durations.
    - Once all segments are written:
      - Patches exact total durations in-place across `mvhd`, `mehd`, `tkhd`, and `mdhd`.
-     - Writes a 64-bit Version 1 global `sidx` in-place right after `moov` (all fragments marked `SAP Type 1`); if the actual fragment count exceeds the reserved slot, it automatically triggers a lossless rewrite and shifts all `moof` offsets accordingly.
+     - Writes a 64-bit Version 1 global `sidx` in-place right after `moov` (all fragments marked `SAP Type 1`, filling any unused headroom with `free`); if fragment count ever exceeds the reserved slot, automatically performs a lossless rewrite and shifts all `moof` offsets accordingly.
 5. **Bit-Exact ALAC Frame Repair**:
    - Restores missing 3-bit `ID_END` stop markers and clears trailing padding bits in-place.
-   - Inspects every frame via the built-in pure-Go ALAC decoder, catching frames that trigger FFmpeg clamping discrepancies (`zmode == 1 && n == 65535`) or bitstream truncation, losslessly re-encoding them into standard Escape ALAC frames, and synchronously updating `trun` sample sizes, `mdat` length, and `maxFrameBytes` in the `alac` cookie.
+   - Uses lightweight `ValidatePacketStrict` (skipping LPC prediction and stereo unmixing) to inspect every frame at minimal CPU cost, invoking full decoding and lossless Escape ALAC re-encoding only when encountering FFmpeg clamping edge cases (`zmode == 1 && n == 65535`) or bitstream truncation, while synchronously updating `trun` sample sizes, `mdat` length, and `maxFrameBytes` in the `alac` cookie.
 
 ### 2. Video (MV): Pure-Go Defragmentation + 500ms Audio-Video Interleaving
 
@@ -178,14 +186,14 @@ After decryption and muxing, `internal/mvmedia/defrag.go` converts MVs into stan
    - Strips `mvex`, sets `ftyp` to `isom` / `iso4`, and outputs in `ftyp → moov → mdat` order with metadata and complete index tables (`stts`, `ctts` v1, `stsc`, `stsz`, `stss`, `stco`/`co64`, `edts`/`elst`) placed upfront.
 2. **500ms Audio-Video Precision Interleaving**:
    - `defragSplitChunksForInterleave` splits long source fragments into sub-chunks of at most `500ms` according to each track's `timescale`.
-   - `defragWriteOrder` uses 128-bit integer cross-multiplication (`bits.Mul64`) to globally interleave video and audio chunks chronologically into physically contiguous `mdat` data, drastically reducing buffer spans and playback stutter during local and remote streaming.
+   - `defragWriteOrder` uses 128-bit integer cross-multiplication (`bits.Mul64`) to globally interleave video and audio chunks chronologically into physically contiguous `mdat` data; during writing, each track maintains its own independent 1MB `posReader` read-ahead buffer to prevent cache thrashing across interleaved offsets, drastically reducing startup latency and stutter during local and remote streaming.
 3. **Large File Safety**:
    - Automatically switches to 64-bit `co64` when offsets exceed safe `stco` limits; caps each `mdat` payload under 2GB and seamlessly splits ultra-high-bitrate 4K videos across multiple `mdat` boxes.
 
 ### 3. Local Pure-Go ALAC → FLAC Streaming Transcoding
 
 When `alac-to-flac: true` is enabled (applies to ALAC only; Atmos and AAC remain `.m4a`):
-- Decodes ALAC PCM directly after each fragment is decrypted without writing intermediate files.
+- Download workers decode ALAC to PCM concurrently right after decryption, while the writer thread encodes FLAC frames sequentially and writes zero-copy directly to disk without intermediate files.
 - Evaluates Independent / Left-Side / Right-Side / Mid-Side stereo decorrelation per frame (for ≤24-bit stereo) alongside 0–4 order Fixed predictors and adaptive Rice coding (up to 16 partitions) to select the most compact lossless representation.
 - Writes complete Vorbis Comments (including `LYRICS`, `ISRC`, `UPC`, `LABEL`, `AUDIOLOCALE`, `ITUNESADVISORY`, etc.) and cover `PICTURE` blocks, then patches the exact audio PCM MD5 and `STREAMINFO` in-place upon stream completion.
 
@@ -246,7 +254,7 @@ When `alac-to-flac: true` is enabled (applies to ALAC only; Atmos and AAC remain
 | Option | Type | Default / Example | Description |
 | :--- | :--- | :--- | :--- |
 | `chunk_downloadthreads` | `int` | `8` | Concurrent segment download threads per track/MV (capped at 12 for audio, 10 for MV; recommended `4–12`) |
-| `NetworkReadBufferKB` | `int` | `4096` | Network read buffer size in KB (defaults to `4096` if unset) |
+| `NetworkReadBufferKB` | `int` | `4096` | Per-connection socket read buffer size in KB for the HTTP/1.1 media client (capped at `256KB` to balance memory under high concurrency) |
 | `BufferSizeKB` | `int` | `4096` | Disk write `bufio.Writer` buffer size in KB (audio mode minimum `256`, cap `8192`; defaults to `4096` if unset) |
 | `aac_downloadthreads` | `int` | `8` | Parallel track download concurrency for AAC albums |
 | `lossless_downloadthreads` | `int` | `8` | Parallel track download concurrency for standard Lossless albums |
@@ -375,12 +383,44 @@ python3 rinha/rinha_worker.py --self-test
 ./amdl "https://music.apple.com/us/station/..."
 ./amdl --all-album "https://music.apple.com/us/artist/..."
 ```
+## Desktop GUI (Electron)
+
+An integrated Electron desktop application (`apple-music-desktop`) wraps the official Apple Music and Apple Music Classical web apps and drives the local Go downloader via `--json-output` with live progress visualization.
+
+### Key UI Features
+- **Dual-Service & Storefront Switching**: Enter any country storefront code (default `cn`) in the taskbar and press Enter to switch regions instantly, toggle between `Music` and `Classical` with one click, and use injected Back / Forward / Refresh navigation controls next to the top logo.
+- **Native In-Page Download Buttons**:
+  - **Album Pages**: Injects the primary download button along with audio trait badges (`AAC`, `Lossless`, `Hi-Res`, `Atmos`, `Master`, `Spatial`); automatically appends a red `Atmos` download button when Dolby Atmos is available.
+  - **Artists / Tracks / Cards / MVs**: Supports one-click full artist discography download (`--all-album`), per-track download (`--song`), and quick download overlays on album/MV cards.
+- **Ame Sidebar & Real ALAC Inspection**: Injects `Search Covers`, `Seed MusicBrainz`, and **Check Track Quality** (`检查曲目音质`) into the sidebar on album pages; fetches the first 16KB of each ALAC stream via Range request to verify real bit depth and sample rate (`[REAL]`, with a 1-minute cooldown).
+- **Floating Taskbar & Standalone Queue Window**:
+  - Paste any Apple Music URL into the taskbar input and press Enter to queue downloads with automatic duplicate detection;
+  - Auto-expands on task start to display album progress and per-track bars (auto-sorted by decrypting → downloading → completed) and collapses when idle;
+  - Includes a dedicated Queue window and full process-group termination on cancel (`taskkill /T` on Windows, `SIGKILL` on macOS/Linux).
+- **Managed Configuration**: Automatically prioritizes `config.yaml` alongside the executable, falling back to the OS `userData` directory initialized from the template; click `Config` in the taskbar to open it directly.
+
+### Running & Building the Desktop App
+
+```bash
+# Install Electron dependencies
+npm install
+
+# Run in development mode (spawns `go run main.go`)
+npm start
+
+# Package for macOS
+npm run build:mac
+
+# Package for Windows (x64 NSIS installer)
+npm run build:win
+```
 
 ## Hiro & Manager
 
 ```bash
 # Hiro Project
 https://github.com/SyngUp/Hiro
+
 # Hiro Manager
 https://github.com/sky8282/Hiro-manager
 ```

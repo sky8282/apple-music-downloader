@@ -314,7 +314,7 @@ func Defragment(input io.ReaderAt, inputSize int64, output io.Writer, opts Defra
 	if err := defragInstallChunkOffsets(ftyp.Size(), moov, tracks, order); err != nil {
 		return fmt.Errorf("calculate output chunk offsets: %w", err)
 	}
-	if err := defragWriteProgressive(r, output, ftyp, moov, tracks, parsed.mdats, order, mdatSizes); err != nil {
+	if err := defragWriteProgressive(input, inputSize, output, ftyp, moov, tracks, parsed.mdats, order, mdatSizes); err != nil {
 		return fmt.Errorf("write progressive MP4: %w", err)
 	}
 	return nil
@@ -1399,7 +1399,8 @@ func defragInstallChunkOffsets(ftypSize uint64, moov *Atom, tracks []*defragTrac
 }
 
 func defragWriteProgressive(
-	r *posReader,
+	input io.ReaderAt,
+	inputSize int64,
 	out io.Writer,
 	ftyp *Atom,
 	moov *Atom,
@@ -1414,6 +1415,11 @@ func defragWriteProgressive(
 	}
 	if _, err := bw.Write(moov.ToBytes()); err != nil {
 		return err
+	}
+
+	readers := make([]*posReader, len(tracks))
+	for i := range tracks {
+		readers[i] = newPosReader(input, inputSize)
 	}
 
 	next := 0
@@ -1455,7 +1461,7 @@ func defragWriteProgressive(
 			if rem := c.size - done; rem < n {
 				n = rem
 			}
-			if err := r.readExactAt(copyBuf[:int(n)], c.offset+done); err != nil {
+			if err := readers[ref.track].readExactAt(copyBuf[:int(n)], c.offset+done); err != nil {
 				return fmt.Errorf("copy track %d chunk %d [%d,%d): %w", t.id, ref.chunk, c.offset, c.offset+c.size, err)
 			}
 			if _, err := bw.Write(copyBuf[:int(n)]); err != nil {

@@ -820,7 +820,7 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 	var (
 		winMu      sync.Mutex
 		winCond    = sync.NewCond(&winMu)
-		rawMap     = make(map[int][]byte)
+		fragMap    = make(map[int]*DecryptedMVFragment)
 		nextFetch  = 0
 		nextWrite  = 0
 		firstErr   error
@@ -908,10 +908,17 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 				if item.track.isRadio {
 					SanitizeRadioBuffer(raw)
 				}
+				keyID := item.segment.PlayReadyKey + "|" + item.segment.WidevineKey + "|" + item.segment.FairPlayKey
+				key := item.track.keys[keyID]
+				decFrag, err := item.track.stream.DecryptFragmentData(raw, key)
+				if err != nil {
+					setErr(fmt.Errorf("解密 %s 分片 %d 失败: %w", item.track.name, idx, err))
+					return
+				}
 				reportProgress(int(doneSegs.Add(1)), "download", false)
 
 				winMu.Lock()
-				rawMap[idx] = raw
+				fragMap[idx] = decFrag
 				winCond.Broadcast()
 				winMu.Unlock()
 			}
@@ -922,29 +929,15 @@ func DownloadMVOrStation(ctx context.Context, opts MVDownloadOptions) error {
 	for nextWrite < len(queue) {
 		winMu.Lock()
 		for {
-			if raw, ok := rawMap[nextWrite]; ok {
-				delete(rawMap, nextWrite)
+			if decFrag, ok := fragMap[nextWrite]; ok {
+				delete(fragMap, nextWrite)
 				idx := nextWrite
 				nextWrite++
 				winCond.Broadcast()
 				winMu.Unlock()
 
 				item := queue[idx]
-				keyID := item.segment.PlayReadyKey + "|" + item.segment.WidevineKey + "|" + item.segment.FairPlayKey
-				key := item.track.keys[keyID]
-
-				clearFrag, err := item.track.stream.Fragment(raw, key, isMux, sequence)
-				if err != nil {
-					setErr(fmt.Errorf("解密 %s 分片 %d 失败: %w", item.track.name, idx, err))
-					break
-				}
-				nMoof, err := CountMoof(clearFrag)
-				if err != nil {
-					setErr(err)
-					break
-				}
-				sequence += nMoof
-				if _, err := bw.Write(clearFrag); err != nil {
+				if err := item.track.stream.WriteNormalizedFragment(bw, decFrag, isMux, &sequence); err != nil {
 					setErr(err)
 					break
 				}

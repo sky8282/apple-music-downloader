@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 )
 
 type MVStream struct {
@@ -71,6 +72,104 @@ func OpenMVStream(raw []byte, base uint32) (*MVStream, []byte, error) {
 		captions: captions,
 		origin:   make(map[uint32]uint64),
 	}, clearInit, nil
+}
+
+type decryptedMVChunk struct {
+	moof       *Atom
+	mdatHeader int
+	mdat       []byte
+}
+
+type DecryptedMVFragment struct {
+	raw    []byte
+	chunks []decryptedMVChunk
+}
+
+func (s *MVStream) DecryptFragmentData(raw []byte, key [16]byte) (*DecryptedMVFragment, error) {
+	spans, err := ListBMFFSpans(raw, 0, len(raw))
+	if err != nil {
+		return nil, err
+	}
+	var chunks []decryptedMVChunk
+	var pendingMoof *Atom
+	var pendingStart uint64
+
+	for _, sp := range spans {
+		switch sp.Kind {
+		case FourCC{'m', 'o', 'o', 'f'}:
+			if pendingMoof != nil {
+				return nil, errors.New("incomplete fragment")
+			}
+			moof, err := AtomFromSpan(raw, sp)
+			if err != nil {
+				return nil, err
+			}
+			pendingMoof = moof
+			pendingStart = uint64(sp.Start)
+		case FourCC{'m', 'd', 'a', 't'}:
+			if pendingMoof == nil {
+				return nil, errors.New("mdat without moof")
+			}
+			moof := pendingMoof
+			moofStart := pendingStart
+			pendingMoof = nil
+
+			payloadStart := uint64(sp.PayloadStart())
+			mdat := raw[sp.PayloadStart():sp.End]
+
+			if _, err := C608RepairFragment(moof, moofStart, mdat, payloadStart, s.captions); err != nil {
+				return nil, err
+			}
+			if _, _, err := DecryptFragment(moof, moofStart, mdat, payloadStart, s.info, key); err != nil {
+				return nil, err
+			}
+			chunks = append(chunks, decryptedMVChunk{
+				moof:       moof,
+				mdatHeader: sp.Header,
+				mdat:       mdat,
+			})
+		}
+	}
+	if pendingMoof != nil || len(chunks) == 0 {
+		return nil, errors.New("missing or incomplete media fragment")
+	}
+	return &DecryptedMVFragment{
+		raw:    raw,
+		chunks: chunks,
+	}, nil
+}
+
+func (s *MVStream) WriteNormalizedFragment(w io.Writer, frag *DecryptedMVFragment, mux bool, sequence *uint32) error {
+	for _, ch := range frag.chunks {
+		if err := s.normalize(ch.moof, mux, sequence); err != nil {
+			return err
+		}
+		singleTrunOffset(ch.moof, uint64(ch.mdatHeader))
+		if _, err := w.Write(ch.moof.ToBytes()); err != nil {
+			return err
+		}
+		sz := uint64(ch.mdatHeader) + uint64(len(ch.mdat))
+		if ch.mdatHeader == 16 {
+			var hdr [16]byte
+			binary.BigEndian.PutUint32(hdr[0:4], 1)
+			copy(hdr[4:8], "mdat")
+			binary.BigEndian.PutUint64(hdr[8:16], sz)
+			if _, err := w.Write(hdr[:]); err != nil {
+				return err
+			}
+		} else {
+			var hdr [8]byte
+			binary.BigEndian.PutUint32(hdr[0:4], uint32(sz))
+			copy(hdr[4:8], "mdat")
+			if _, err := w.Write(hdr[:]); err != nil {
+				return err
+			}
+		}
+		if _, err := w.Write(ch.mdat); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *MVStream) Fragment(raw []byte, key [16]byte, mux bool, sequence uint32) ([]byte, error) {

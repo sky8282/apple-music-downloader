@@ -61,6 +61,12 @@ type keyInflight struct {
 	err  error
 }
 
+type m3u8Inflight struct {
+	done chan struct{}
+	url  string
+	err  error
+}
+
 type Client struct {
 	httpClient      *http.Client
 	rinha           *RinhaPool
@@ -71,6 +77,10 @@ type Client struct {
 	keyCache      map[string]*KeyResult
 	inflightMu    sync.Mutex
 	inflight      map[string]*keyInflight
+	m3u8Mu        sync.RWMutex
+	m3u8Cache     map[string]string
+	m3u8FlightMu  sync.Mutex
+	m3u8Inflight  map[string]*m3u8Inflight
 }
 
 func NewClient(defaultDeviceID, pythonBin, rinhaScriptPath string) *Client {
@@ -105,6 +115,8 @@ func NewClient(defaultDeviceID, pythonBin, rinhaScriptPath string) *Client {
 		defaultDeviceID: strings.TrimSpace(defaultDeviceID),
 		keyCache:        make(map[string]*KeyResult),
 		inflight:        make(map[string]*keyInflight),
+		m3u8Cache:       make(map[string]string),
+		m3u8Inflight:    make(map[string]*m3u8Inflight),
 	}
 }
 
@@ -394,6 +406,50 @@ func (c *Client) CheckM3U8(ctx context.Context, addrs []string, adamID string) (
 	if adamStr == "" {
 		return "", errors.New("adamId 为空")
 	}
+
+	c.m3u8Mu.RLock()
+	if cached, ok := c.m3u8Cache[adamStr]; ok {
+		c.m3u8Mu.RUnlock()
+		return cached, nil
+	}
+	c.m3u8Mu.RUnlock()
+
+	c.m3u8FlightMu.Lock()
+	if call, ok := c.m3u8Inflight[adamStr]; ok {
+		c.m3u8FlightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.url, call.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	call := &m3u8Inflight{done: make(chan struct{})}
+	c.m3u8Inflight[adamStr] = call
+	c.m3u8FlightMu.Unlock()
+
+	defer func() {
+		c.m3u8FlightMu.Lock()
+		delete(c.m3u8Inflight, adamStr)
+		c.m3u8FlightMu.Unlock()
+		close(call.done)
+	}()
+
+	resURL, err := c.fetchM3U8FromAddrs(ctx, addrs, adamStr)
+	if err == nil && resURL != "" {
+		c.m3u8Mu.Lock()
+		if len(c.m3u8Cache) > 2000 {
+			c.m3u8Cache = make(map[string]string)
+		}
+		c.m3u8Cache[adamStr] = resURL
+		c.m3u8Mu.Unlock()
+	}
+	call.url = resURL
+	call.err = err
+	return resURL, err
+}
+
+func (c *Client) fetchM3U8FromAddrs(ctx context.Context, addrs []string, adamStr string) (string, error) {
 	var lastErr error
 	for _, addr := range addrs {
 		base := NormalizeBaseURL(addr)

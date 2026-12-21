@@ -454,7 +454,7 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 	encodedLang := url.QueryEscape(langParam)
 	lrcTypes := []string{"syllable-lyrics", "lyrics"}
 
-	fetchOne := func(curSF, ltype string) (Result, bool, bool) {
+	fetchOne := func(cCtx context.Context, curSF, ltype string) (Result, bool, bool) {
 		muTok := ""
 		if opts.MediaUserTokenFor != nil {
 			muTok = strings.TrimSpace(opts.MediaUserTokenFor(curSF))
@@ -463,7 +463,7 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 			"https://amp-api.music.apple.com/v1/catalog/%s/songs/%s/%s?l=%s&extend=ttmlLocalizations",
 			curSF, opts.SongID, ltype, encodedLang,
 		)
-		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		reqCtx, cancel := context.WithTimeout(cCtx, 15*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
 		if err != nil {
@@ -516,7 +516,7 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 
 	var fallback Result
 	if len(sfList) > 0 {
-		if res, hasTrans, ok := fetchOne(sfList[0], lrcTypes[0]); ok {
+		if res, hasTrans, ok := fetchOne(ctx, sfList[0], lrcTypes[0]); ok {
 			if opts.NoTrans || hasTrans {
 				putCachedLyrics(cacheKey, res)
 				return res
@@ -539,34 +539,37 @@ func Fetch(ctx context.Context, opts FetchOptions) Result {
 		}
 	}
 
-	type candOut struct {
-		res      Result
-		hasTrans bool
-		ok       bool
-	}
-	outs := make([]candOut, len(cands))
-	var wg sync.WaitGroup
-	for idx, c := range cands {
-		wg.Add(1)
-		go func(i int, cand lrcCand) {
-			defer wg.Done()
-			r, ht, ok := fetchOne(cand.sf, cand.ltype)
-			outs[i] = candOut{res: r, hasTrans: ht, ok: ok}
-		}(idx, c)
-	}
-	wg.Wait()
-
-	for _, o := range outs {
-		if o.ok && (opts.NoTrans || o.hasTrans) {
-			putCachedLyrics(cacheKey, o.res)
-			return o.res
+	if len(cands) > 0 {
+		type candOut struct {
+			idx      int
+			res      Result
+			hasTrans bool
+			ok       bool
 		}
-	}
-	if fallback.LRC == "" {
-		for _, o := range outs {
-			if o.ok {
+		candCtx, candCancel := context.WithCancel(ctx)
+		defer candCancel()
+		resCh := make(chan candOut, len(cands))
+		for idx, c := range cands {
+			go func(i int, cand lrcCand) {
+				r, ht, ok := fetchOne(candCtx, cand.sf, cand.ltype)
+				resCh <- candOut{idx: i, res: r, hasTrans: ht, ok: ok}
+			}(idx, c)
+		}
+
+		bestFallbackIdx := len(cands) + 1
+		for range cands {
+			o := <-resCh
+			if !o.ok {
+				continue
+			}
+			if opts.NoTrans || o.hasTrans {
+				candCancel()
+				putCachedLyrics(cacheKey, o.res)
+				return o.res
+			}
+			if fallback.LRC == "" || o.idx < bestFallbackIdx {
 				fallback = o.res
-				break
+				bestFallbackIdx = o.idx
 			}
 		}
 	}
