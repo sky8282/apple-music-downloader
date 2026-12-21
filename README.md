@@ -417,10 +417,8 @@ npm run build:win
 
 ## Hiro & Manager
 
-```bash
-# Hiro Project
+* Hiro Project
 https://github.com/SyngUp/Hiro
 
-# Hiro Manager
+* Hiro Manager
 https://github.com/sky8282/Hiro-manager
-```

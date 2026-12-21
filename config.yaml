@@ -12,7 +12,7 @@ accounts:
     storefront: "us"
     media-user-token: ""
     authorization-token: ""
-    listen-port: "192.168.1.147:8001"
+    listen-port: "192.168.1.147:7002"
 # ----------------------------------------------------------------
 # HTTP Wrapper 与常驻 Rinha 离线派生设置
 get-account-from-device: true   # 启动时从各账号 listen-port 的 HTTP /token 自动拉取 media-user-token

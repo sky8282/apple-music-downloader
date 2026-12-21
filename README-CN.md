@@ -420,10 +420,9 @@ npm run build:win
 ```
 
 ## Hiro 与管理器
-```bash
-# Hiro 项目
+
+* Hiro 项目
 https://github.com/SyngUp/Hiro
 
-# Hiro 管理器
+* Hiro 管理器
 https://github.com/sky8282/Hiro-manager
-```
