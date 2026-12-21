@@ -729,7 +729,7 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 
 		if enableFmp4Index {
 			sidxSlotOffset = bytesWritten
-			sidxReserveSize = 40 + 12*(len(pl.Segments)+32)
+			sidxReserveSize = 40 + 12*len(pl.Segments)
 			if _, err := bw.Write(BuildFreeBox(sidxReserveSize)); err != nil {
 				return nil, err
 			}
@@ -1135,16 +1135,10 @@ func DownloadAudioTrack(ctx context.Context, opts AudioDownloadOptions) (*AudioD
 			if len(frags) <= math.MaxUint16 {
 				sidxSize := 40 + 12*len(frags)
 				rem := sidxReserveSize - sidxSize
-				if rem == 0 || rem >= 8 {
-					firstOff := uint64(rem) + uint64(leadingExtraBytes)
-					sidxBuf := BuildGlobalSIDX(initInfo.TrackID, initInfo.MediaTimescale, earliestPTS, firstOff, frags)
+				if rem == 0 {
+					sidxBuf := BuildGlobalSIDX(initInfo.TrackID, initInfo.MediaTimescale, earliestPTS, uint64(leadingExtraBytes), frags)
 					if _, err := outFile.WriteAt(sidxBuf, sidxSlotOffset); err != nil {
 						return nil, fmt.Errorf("回写全局 sidx 失败: %w", err)
-					}
-					if rem >= 8 {
-						if _, err := outFile.WriteAt(BuildFreeBox(rem), sidxSlotOffset+int64(len(sidxBuf))); err != nil {
-							return nil, fmt.Errorf("回写 sidx 尾部 free 失败: %w", err)
-						}
 					}
 				} else {
 					if err := outFile.Close(); err != nil {

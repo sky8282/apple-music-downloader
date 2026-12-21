@@ -87,7 +87,7 @@ Multi-Threaded Semaphore Scheduling (independent hires / lossless / aac concurre
   ├─► Dynamic ByteRange coalescing (<12MB: 1.5MB; 12–30MB: 2.5MB; ≥30MB: 3.75MB)
   ├─► Sliding-window concurrent segment download (window = max(4, concurrency×2), 4 retries w/ exponential backoff)
   ├─► Stream decryption + bit-exact ALAC repair / pure-Go streaming FLAC transcode + fMP4 index normalization
-  └─► Write to temp file (*.tmp) → Patch global sidx / duration / FLAC STREAMINFO → Atomic rename
+  └─► Write to temp file (*.tmp) → Patch global sidx (exact slot, first_offset=0) / duration / FLAC STREAMINFO → Atomic rename
 ```
 
 - **Per-Track Account Failover**: Each track starts with its round-robin assigned account and retries up to 3 times (2s interval). If all attempts fail, it automatically switches to the next account in `workingAccounts` until all available accounts are exhausted.
@@ -169,11 +169,11 @@ After downloading encrypted streams, `.m4a` files (ALAC / Atmos / AAC) undergo s
 3. **Fragment Cleanup & Trailing `mfra` Removal**:
    - Actively drops per-fragment `styp`, local `sidx`, **trailing `mfra`**, `free`, `prft`, and `emsg` during streaming writes. Removing trailing `mfra` eliminates the need for players and media servers to issue an extra end-of-file HTTP Range request during initialization.
 4. **Global Single `sidx` Index & Exact Duration Patching**:
-   - Inserts a 64-bit `mehd` box inside `mvex` and reserves a headroom-buffered `sidx` slot (`40 + 12 × (segment_count + 32)` bytes, initially padded with `free`) immediately following `moov`, virtually eliminating full-file secondary rewrites.
+   - Inserts a 64-bit `mehd` box inside `mvex` and reserves an exact `sidx` slot (`40 + 12 × segment_count` bytes) immediately following `moov` so `sidx` sits directly before the first `moof` (`first_offset = 0`, no intervening `free` box).
    - Before writing each `moof + mdat`, `NormalizeAndIndexMoofMdat` rewrites monotonically increasing `mfhd` sequence numbers, contiguous `tfdt` decode timestamps, and accurate `base_data_offset` / `data_offset`, recording exact fragment byte sizes and durations.
    - Once all segments are written:
      - Patches exact total durations in-place across `mvhd`, `mehd`, `tkhd`, and `mdhd`.
-     - Writes a 64-bit Version 1 global `sidx` in-place right after `moov` (all fragments marked `SAP Type 1`, filling any unused headroom with `free`); if fragment count ever exceeds the reserved slot, automatically performs a lossless rewrite and shifts all `moof` offsets accordingly.
+     - Writes a 64-bit Version 1 global `sidx` in-place right after `moov` (all fragments marked `SAP Type 1`); if the actual fragment count differs from the reserved slot, automatically performs an exact lossless rewrite and shifts all `moof` offsets accordingly.
 5. **Bit-Exact ALAC Frame Repair**:
    - Restores missing 3-bit `ID_END` stop markers and clears trailing padding bits in-place.
    - Uses lightweight `ValidatePacketStrict` (skipping LPC prediction and stereo unmixing) to inspect every frame at minimal CPU cost, invoking full decoding and lossless Escape ALAC re-encoding only when encountering FFmpeg clamping edge cases (`zmode == 1 && n == 65535`) or bitstream truncation, while synchronously updating `trun` sample sizes, `mdat` length, and `maxFrameBytes` in the `alac` cookie.

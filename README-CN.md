@@ -90,7 +90,7 @@
   ├─► ByteRange 动态合并（<12MB 合并至 1.5MB；12~30MB 2.5MB；≥30MB 3.75MB）
   ├─► 滑动窗口并发下载分片（窗口 = max(4, concurrency×2)，单片 4 次指数退避重试）
   ├─► 边下边解密 + ALAC 位级修复 / 纯 Go 流式转码 FLAC + fMP4 索引规范化
-  └─► 写入临时文件 (*.tmp) → 回写全局 sidx / 时长 / FLAC STREAMINFO → 原子重命名
+  └─► 写入临时文件 (*.tmp) → 原地回写全局 sidx（精确槽位，first_offset=0）/ 时长 / FLAC STREAMINFO → 原子重命名
 ```
 
 - **单曲级账号兜底**：每首曲目从轮询分配的起始账号开始下载；单账号最多重试 3 次（间隔 2 秒），若仍失败自动切换至 `workingAccounts` 中的下一个账号继续尝试，直到所有可用账号耗尽。
@@ -172,11 +172,11 @@
 3. **剔除分片冗余盒与尾部 `mfra`**：
    - 流式写盘阶段主动丢弃每个分片中的 `styp`、局部 `sidx`、**尾部 `mfra`**、`free`、`prft`、`emsg`。去除尾部 `mfra` 后，播放器与流媒体服务端不再需要额外发一次文件末尾 HTTP Range 请求即可完成初始化。
 4. **重建全局单一 `sidx` 索引 + 精确时长回写**：
-   - 在 `mvex` 中补全 64-bit `mehd` 盒子；紧接 `moov` 之后预留含 32 个安全余量的 `sidx` 槽位（`40 + 12 × (分片数 + 32)` 字节，初始以 `free` 占位），几乎彻底避免整文件二次重写。
+   - 在 `mvex` 中补全 64-bit `mehd` 盒子；紧接 `moov` 之后按分片数精确预留 `sidx` 槽位（`40 + 12 × 分片数` 字节），确保 `sidx` 紧贴首个 `moof`（`first_offset = 0`、无中间 `free` 盒）。
    - 每个 `moof + mdat` 落盘前通过 `NormalizeAndIndexMoofMdat` 重写连续递增的 `mfhd` 序号、连续单调的 `tfdt` 解码时间戳及准确的 `base_data_offset` / `data_offset`，并记录精确分片字节长度与时长。
    - 全部写入完成后：
      - 原地回写 `mvhd`、`mehd`、`tkhd`、`mdhd` 四处精确总时长；
-     - 在 `moov` 后原地写入 64-bit Version 1 全局 `sidx`（所有分片标记 `SAP Type 1`，剩余空间原地填充 `free`）；若极端情况下实际分片数仍超出预留槽位，自动触发无损重写并同步修正所有 `moof` 偏移。
+     - 在 `moov` 后原地写入 64-bit Version 1 全局 `sidx`（所有分片标记 `SAP Type 1`）；若实际分片数与预留槽位不一致，自动触发无损精确重写并同步修正所有 `moof` 偏移。
 5. **ALAC 帧级位精确修复**：
    - 原地修复缺失的 3-bit `ID_END` 结束标记与尾随填充位；
    - 使用轻量级 `ValidatePacketStrict` 跳过 LPC 预测与立体声反混音进行高速逐帧巡检，仅在拦截到触发 FFmpeg 溢出钳位差异（`zmode == 1 && n == 65535`）或截断异常的帧时才执行完整解码并无损重编码为标准 Escape ALAC 帧，自动同步修正 `trun` 样本大小、`mdat` 长度与 `alac` Cookie 中的 `maxFrameBytes`。
