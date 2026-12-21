@@ -529,7 +529,7 @@ func main() {
 
 	pflag.Parse()
 
-	defaultCfgPath := ensureDefaultFiles(jsonOutput)
+	defaultCfgPath := core.EnsureDefaultFiles(jsonOutput)
 	if strings.TrimSpace(core.ConfigPath) == "" {
 		core.ConfigPath = defaultCfgPath
 	}
