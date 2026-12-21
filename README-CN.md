@@ -328,7 +328,7 @@ MV 解密混流完成后，经由 `internal/mvmedia/defrag.go` 转换为标准�
 | `--tagging-threads` | `int` | `8` | 指定标签处理最大并发数 |
 | `--json-output` | `bool` | `false` | 启用 JSON 行日志输出（供桌面端/管理器解析进度与状态） |
 | `-r`, `--r` | `bool` | `false` | 交互输入 API Key（或完整带鉴权 URL），从兼容节点 `/status` 拉取可用区域并自动补全至 `config.yaml` |
-| `go run main.go` | `string` | `""` |直接回城进入 TXT 模式 |
+| `go run main.go` | `string` | `""` |直接回车进入 TXT 模式 |
 
 ### 环境变量
 
