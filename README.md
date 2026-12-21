@@ -334,7 +334,7 @@ When `alac-to-flac: true` is enabled (applies to ALAC only; Atmos and AAC remain
 | `--mv-max` | `int` | From config | Override `mv-max` from the config file |
 | `--tagging-threads` | `int` | `8` | Specify max concurrency for tagging operations |
 | `--json-output` | `bool` | `false` | Enable JSON-line log output (for desktop apps / managers to parse progress and status) |
-| `-r`, `--r` | `bool` | `false` | Interactively prompt for an API Key (or full authenticated URL), fetch available regions from a compatible `/status` endpoint, and append missing storefronts to `config.yaml` |
+| -r, --r | bool | false | Interactively enter the N佬 Public API Key (or a full authenticated URL), fetch available regions from a compatible /status endpoint, and automatically append missing storefronts to config.yaml |
 | `go run main.go` | `string` | `""` | Press Enter directly to enter interactive / TXT batch mode |
 
 ### Environment Variables
