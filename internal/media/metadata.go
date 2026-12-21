@@ -243,6 +243,51 @@ type removeRegion struct {
 	end   int
 }
 
+func writeBoxSize(u8 []byte, b boxHdr, newSize int) {
+	if b.dataStart-b.start == 16 {
+		binary.BigEndian.PutUint64(u8[b.start+8:b.start+16], uint64(newSize))
+	} else {
+		binary.BigEndian.PutUint32(u8[b.start:b.start+4], uint32(newSize))
+	}
+}
+
+func sampleEntryChildOffset(u8 []byte, entry boxHdr, isVideo bool) int {
+	if isVideo {
+		return 78
+	}
+	if entry.dataStart+10 <= entry.end {
+		ver := readU16(u8, entry.dataStart+8)
+		if ver == 1 {
+			return 44
+		}
+		if ver == 2 {
+			return 64
+		}
+	}
+	return 28
+}
+
+func collectEntryFreeRegions(u8 []byte, entry boxHdr, isVideo bool) ([]removeRegion, int) {
+	childOff := sampleEntryChildOffset(u8, entry, isVideo)
+	start := entry.dataStart + childOff
+	if start >= entry.end {
+		return nil, 0
+	}
+	children := readChildBoxes(u8, start, entry.end)
+	if len(children) == 0 || children[len(children)-1].end != entry.end {
+		return nil, 0
+	}
+	var regs []removeRegion
+	removed := 0
+	for _, c := range children {
+		if c.btype == [4]byte{'f', 'r', 'e', 'e'} {
+			regs = append(regs, removeRegion{start: c.start, end: c.end})
+			removed += c.end - c.start
+		}
+	}
+	return regs, removed
+}
+
 func shiftChunkOffsetsInPlace(u8 []byte, start, end int, threshold int64, delta int64) {
 	for _, b := range readChildBoxes(u8, start, end) {
 		switch b.btype {
@@ -375,7 +420,18 @@ func InjectMP4Tags(input []byte, meta MP4Metadata, coverBuf []byte, baseOffset i
 		if !ok {
 			continue
 		}
-		minf, ok := findBox(readChildBoxes(u8, mdia.dataStart, mdia.end), [4]byte{'m', 'i', 'n', 'f'})
+		mdiaChildren := readChildBoxes(u8, mdia.dataStart, mdia.end)
+		isAudio := false
+		isVideo := false
+		if hdlr, ok := findBox(mdiaChildren, [4]byte{'h', 'd', 'l', 'r'}); ok && hdlr.dataStart+12 <= hdlr.end {
+			switch string(u8[hdlr.dataStart+8 : hdlr.dataStart+12]) {
+			case "soun":
+				isAudio = true
+			case "vide":
+				isVideo = true
+			}
+		}
+		minf, ok := findBox(mdiaChildren, [4]byte{'m', 'i', 'n', 'f'})
 		if !ok {
 			continue
 		}
@@ -388,30 +444,56 @@ func InjectMP4Tags(input []byte, meta MP4Metadata, coverBuf []byte, baseOffset i
 			continue
 		}
 		entryCount := readU32(u8, stsd.dataStart+4)
-		if entryCount > 1 {
-			entries := readChildBoxes(u8, stsd.dataStart+8, stsd.end)
-			if len(entries) > 1 {
-				first := entries[0]
-				second := entries[1]
-				if (first.end-first.start) == (second.end-second.start) && first.btype == second.btype {
-					binary.BigEndian.PutUint32(u8[stsd.dataStart+4:stsd.dataStart+8], 1)
-					removedSize := stsd.end - second.start
-					stsdDelta -= removedSize
-					removeRegions = append(removeRegions, removeRegion{start: second.start, end: stsd.end})
+		entries := readChildBoxes(u8, stsd.dataStart+8, stsd.end)
+		stsdRemoved := 0
+		mergedThis := false
 
-					binary.BigEndian.PutUint32(u8[stsd.start:stsd.start+4], uint32((stsd.end-stsd.start)-removedSize))
-					binary.BigEndian.PutUint32(u8[stbl.start:stbl.start+4], uint32((stbl.end-stbl.start)-removedSize))
-					binary.BigEndian.PutUint32(u8[minf.start:minf.start+4], uint32((minf.end-minf.start)-removedSize))
-					binary.BigEndian.PutUint32(u8[mdia.start:mdia.start+4], uint32((mdia.end-mdia.start)-removedSize))
-					binary.BigEndian.PutUint32(u8[trak.start:trak.start+4], uint32((trak.end-trak.start)-removedSize))
+		if entryCount > 1 && len(entries) > 1 {
+			first := entries[0]
+			second := entries[1]
+			firstRegs, firstFree := []removeRegion(nil), 0
+			secondFree := 0
+			if isAudio || isVideo {
+				firstRegs, firstFree = collectEntryFreeRegions(u8, first, isVideo)
+				_, secondFree = collectEntryFreeRegions(u8, second, isVideo)
+			}
+			if first.btype == second.btype && (first.end-first.start-firstFree) == (second.end-second.start-secondFree) {
+				mergedThis = true
+				stsdMerged = true
+				binary.BigEndian.PutUint32(u8[stsd.dataStart+4:stsd.dataStart+8], 1)
+				if firstFree > 0 {
+					removeRegions = append(removeRegions, firstRegs...)
+					writeBoxSize(u8, first, (first.end-first.start)-firstFree)
+					stsdRemoved += firstFree
+				}
+				removeRegions = append(removeRegions, removeRegion{start: second.start, end: stsd.end})
+				stsdRemoved += stsd.end - second.start
+			}
+		}
+
+		if !mergedThis && (isAudio || isVideo) {
+			for _, eb := range entries {
+				regs, freeSz := collectEntryFreeRegions(u8, eb, isVideo)
+				if freeSz > 0 {
+					removeRegions = append(removeRegions, regs...)
+					writeBoxSize(u8, eb, (eb.end-eb.start)-freeSz)
+					stsdRemoved += freeSz
 				}
 			}
+		}
+
+		if stsdRemoved > 0 {
+			writeBoxSize(u8, stsd, (stsd.end-stsd.start)-stsdRemoved)
+			writeBoxSize(u8, stbl, (stbl.end-stbl.start)-stsdRemoved)
+			writeBoxSize(u8, minf, (minf.end-minf.start)-stsdRemoved)
+			writeBoxSize(u8, mdia, (mdia.end-mdia.start)-stsdRemoved)
+			writeBoxSize(u8, trak, (trak.end-trak.start)-stsdRemoved)
+			stsdDelta -= stsdRemoved
 		}
 	}
 
 	if stsdDelta < 0 {
-		stsdMerged = true
-		binary.BigEndian.PutUint32(u8[moov.start:moov.start+4], uint32((moov.end-moov.start)+stsdDelta))
+		writeBoxSize(u8, moov, (moov.end-moov.start)+stsdDelta)
 		newBuf := make([]byte, 0, len(u8)+stsdDelta)
 		sort.Slice(removeRegions, func(i, j int) bool {
 			return removeRegions[i].start < removeRegions[j].start
@@ -426,7 +508,7 @@ func InjectMP4Tags(input []byte, meta MP4Metadata, coverBuf []byte, baseOffset i
 
 		for _, top := range readChildBoxes(u8, 0, len(u8)) {
 			if top.btype == [4]byte{'m', 'o', 'o', 'f'} {
-				patchMoofTFHD(u8, top, int64(stsdDelta), true)
+				patchMoofTFHD(u8, top, int64(stsdDelta), stsdMerged)
 			}
 		}
 		shiftChunkOffsetsInPlace(u8, 0, len(u8), baseOffset+int64(moov.start)+1, int64(stsdDelta))
