@@ -529,6 +529,11 @@ func main() {
 
 	pflag.Parse()
 
+	defaultCfgPath := ensureDefaultFiles(jsonOutput)
+	if strings.TrimSpace(core.ConfigPath) == "" {
+		core.ConfigPath = defaultCfgPath
+	}
+
 	if syncRegions && !jsonOutput {
 		cfgPath := resolveConfigPath(core.ConfigPath)
 		apiKey := promptAPIKey()
